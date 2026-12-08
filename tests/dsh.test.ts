@@ -54,6 +54,7 @@ const turn = {
   contextFile: "/ctx.json",
   folder: "/run",
 };
+const tmp = ["--add-dir", "/run/tmp"];
 
 test("DSH: access is the permission preset every time, nothing waits for approval, and a resumed turn goes on in its session", () => {
   const policy = ["--approval-policy", "never"];
@@ -61,7 +62,7 @@ test("DSH: access is the permission preset every time, nothing waits for approva
   assert.deepEqual(argv.slice(0, 3), [program, "headless", "--json"]);
   assert.deepEqual(
     argv.slice(3),
-    ["--permission-mode", "workspace-write", ...policy, "做这件事"],
+    ["--permission-mode", "workspace-write", ...tmp, ...policy, "做这件事"],
     "a new session takes no id: dsh makes its own and reports it",
   );
   for (const [access, preset] of [
@@ -75,11 +76,22 @@ test("DSH: access is the permission preset every time, nothing waits for approva
   assert.deepEqual(again.slice(3), [
     "--permission-mode",
     "read-only",
+    ...tmp,
     ...policy,
     "--session-id",
     "session-1",
     "做这件事",
   ]);
+});
+
+// Bash's own /tmp is a fresh private tmpfs per call: a file written there is gone for the next call and for the file
+// tools, which see the host's /tmp. So every turn is handed its run's temp folder as an extra writable root, and it is
+// the same one on a resumed turn — otherwise a script written with `write` can't be run by `bash`, and a log written by
+// one call can't be read by the next.
+test("DSH: the run's own temp folder is a writable root on every turn", () => {
+  for (const extra of [{}, { resume: "session-1" }]) {
+    assert.deepEqual(dsh.command({ ...turn, ...extra }).slice(5, 7), ["--add-dir", "/run/tmp"]);
+  }
 });
 
 const lines = (...events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");

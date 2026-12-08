@@ -5,6 +5,7 @@
 // otherwise, so they're given every time; nobody is there to approve anything, so a call that needs it is refused rather than
 // left waiting. It has no desktop session to open.
 import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, tail, type Adapter, type Reading, type Usage } from "../../worker/agents.ts";
 import { addUsage } from "../../protocol/validate.ts";
@@ -38,6 +39,11 @@ export default {
     "--json",
     "--permission-mode",
     PRESET[turn.access],
+    // Bash's own /tmp is a private tmpfs made fresh for each call, while the file tools see the host's: a script written
+    // with `write` can't be run by `bash`, and a log one call wrote can't be read by the next. The run's temp folder is
+    // therefore a writable root, and the worker hands its path over as TMPDIR.
+    "--add-dir",
+    join(turn.folder, "tmp"),
     "--approval-policy",
     "never",
     ...(turn.resume ? ["--session-id", turn.resume] : []),
