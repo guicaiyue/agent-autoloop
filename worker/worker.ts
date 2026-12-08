@@ -107,6 +107,10 @@ function agentEnvironment(entry: Entry) {
     AGENT_AUTOLOOP_HOME: HOME,
     AGENT_AUTOLOOP_RUN: String(entry.run),
     AGENT_AUTOLOOP_CONTEXT: path.join(entry.dir, "context.json"),
+    // The agent's own temp folder, inside its run folder: the sandboxes that hand bash a private /tmp make the host's
+    // one invisible, so a script written with the file tools could not be run, and a log written by one call would be
+    // gone for the next. It is created before the launch and is the only place outside the workspace the agent may write.
+    TMPDIR: path.join(entry.dir, "tmp"),
   };
 }
 
@@ -223,6 +227,7 @@ export function createWorker({
     delete entry.stopping;
     delete entry.why;
     save(entry);
+    mkdirSync(path.join(entry.dir, "tmp"), { recursive: true });
     const { rule, agent } = entry.job;
     const cwd = rule.cwd.replace(/^~(?=[/\\])/, homedir());
     const turn: Turn = {

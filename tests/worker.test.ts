@@ -252,6 +252,20 @@ test("a job runs in its rule's folder with the prompt and context file, and with
   assert.equal(w.entries().length, 0, "handed in and let go");
 });
 
+// Bash's /tmp is a fresh private tmpfs per call, and the file tools see the host's /tmp instead: a run that keeps its
+// scratch files there loses them between calls, or reads yesterday's copy. So each run gets a temp folder of its own
+// inside its run folder, handed over as TMPDIR and there to write to.
+test("a job's temp folder is its own, inside the run folder", async () => {
+  const hub = fakeHub();
+  const given = job({ command: ["/bin/sh", "-c", `printf '%s' "$TMPDIR" > tmpdir.txt`] });
+  hub.jobs.push(given);
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  const dir = join(home, "worker", "runs", `${given.run}-1`);
+  assert.equal(readFileSync(join(folder, "tmpdir.txt"), "utf8"), join(dir, "tmp"));
+  assert.ok(existsSync(join(dir, "tmp")), "there to write to before the agent starts");
+});
+
 test("a bad exit code, or no last message, is a failure saying why", async () => {
   const hub = fakeHub();
   const bad = job({ command: ["/bin/sh", "-c", "echo boom >&2; exit 3"] });
