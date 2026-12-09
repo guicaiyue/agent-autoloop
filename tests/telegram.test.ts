@@ -29,6 +29,11 @@ const base: Card = {
   link: "https://hub.test/c/x",
 };
 
+/** The data a button answers with; a URL button opens a page instead (see `console` in the channel's options). */
+function answerOf(button: { text: string; callback_data?: string; url?: string }) {
+  return button.callback_data ?? `url:${button.url}`;
+}
+
 /** A hung channel outlives its test: the stop is given here so a timeout ends both. */
 async function eventually(check: () => boolean, ms = 3000, stop?: AbortController) {
   const start = Date.now();
@@ -81,7 +86,7 @@ async function botApi(options: { updates?: any[]; refuse?: string; refuseWith?: 
 test("a card shows its buttons while it's open, and what became of it after", () => {
   const open = render(base);
   assert.deepEqual(
-    open.keyboard.map((row) => row.map((button) => button.callback_data)),
+    open.keyboard.map((row) => row.map(answerOf)),
     [["c:5:0", "c:5:1"], ["w:5"]],
     "two short options sit side by side; the last button asks for words",
   );
@@ -103,7 +108,7 @@ test("a card shows its buttons while it's open, and what became of it after", ()
     "a heads-up looks different from a question",
   );
   assert.deepEqual(
-    render({ ...base, kind: "notice", options: ["已处理"] }).keyboard.map((row) => row[0].callback_data),
+    render({ ...base, kind: "notice", options: ["已处理"] }).keyboard.map((row) => answerOf(row[0])),
     ["c:5:0", "wn:5"],
     "a heads-up asks for a handling note rather than an answer, and keeps its one option on its own row",
   );
@@ -122,6 +127,40 @@ test("a card shows its buttons while it's open, and what became of it after", ()
   assert.match(render({ ...base, state: "decided", choice: 1 }).text, /⏳ 已记录：留着，等这轮跑完/);
   assert.match(render({ ...base, state: "closed", result: "问题自己好了" }).text, /✅ 结案：问题自己好了/);
   assert.match(render({ ...base, kind: "notice", state: "closed", options: [], result: "已处理" }).text, /✅ 已处理/);
+});
+
+test("a card that is still open gets a button to the console, when the config names one", () => {
+  const open = render(base, undefined, "https://console.example/");
+  assert.deepEqual(
+    open.keyboard.at(-1),
+    [{ text: "🖥 打开看板", url: "https://console.example/#/cards" }],
+    "a trailing slash in the config doesn't double the one before #",
+  );
+  assert.deepEqual(
+    render({ ...base, state: "done", choice: 0, result: "删了" }, undefined, "https://console.example").keyboard,
+    [],
+    "a settled card has nothing left to press, the console included",
+  );
+  assert.deepEqual(
+    render(base).keyboard.map((row) => row.map(answerOf)),
+    [["c:5:0", "c:5:1"], ["w:5"]],
+    "without a console in the config the buttons are the answers alone",
+  );
+  assert.deepEqual(
+    render(base, undefined, "ftp://console.example").keyboard.map((row) => row.map(answerOf)),
+    [["c:5:0", "c:5:1"], ["w:5"]],
+    "only an http(s) address becomes a button: that is all Telegram opens",
+  );
+});
+
+test("a link a card carries is said the way a phone can open it", () => {
+  const lan = "http://192.168.1.4:19000/autoloop/x.png";
+  const shown = render({ ...base, link: lan }, (url) =>
+    url.replace("http://192.168.1.4:19000", "https://media.example"),
+  );
+  assert.match(shown.text, /https:\/\/media\.example\/autoloop\/x\.png/, "the public name is what a phone can open");
+  assert.ok(!shown.text.includes("192.168.1.4"), "a LAN address opens nothing on a phone");
+  assert.match(render(base).text, /https:\/\/hub\.test\/c\/x/, "a link nothing rewrites is sent as it is");
 });
 
 test("a card is sent once, then changed in place", { timeout: 20_000 }, async () => {

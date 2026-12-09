@@ -99,6 +99,7 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 - 上传：`agent-autoloop attach 截图.png`，按 `config.json` 的 `attachments`（`endpoint`、`bucket`、`accessKey`、`secretKey`，可选 `prefix`）用 SigV4 放进对象存储，打印可以直接写进回执正文的链接。同样的字节永远落到同一个地址，重发卡片不会堆出新对象。
 - 通道：Telegram 取第一个这样的链接，先 `HEAD`；超过 10 MB 就不下载，直接发文字；否则 15 秒内下载并作为照片或文件发出，正文作为 caption（上限 1024 字），按钮照挂。取不到、超时、类型不支持，都退回发原来的文字链接——附件的失败不是卡片的失败，不报告 `failed`。
 - **两种地址**：上传和取图走这个网络能到的那一个（`endpoint`），卡片正文里写手机能打开的那一个（`attachments.publicUrl`）。通道用 `media: { public, local }` 把两者对起来（`local` 可以写一组，内网有几种写法就写几种）：正文里的内网链接先换成域名再发，取图时反过来换回内网。少了这一步，手机上点开的是 `192.168.x.x`，什么也打不开；中台发出去的链接不会因为读者在哪个网络而变。
+- **跳回看板**：`channels.telegram.console` 写手机能打开的那个看板地址（tailnet 的 `https://…:8443`，不是 `127.0.0.1`）。还开着的卡片会在「自己写」下面多一个 `🖥 打开看板` 按钮，指向 `#/cards`；已经结掉的卡片没有按钮。只接受 `http(s)`——那是 Telegram 唯一会替你打开的东西。
 - 只有第一个链接会变成媒体，其余仍留在正文里。媒体消息没有正文，后续版本只能改 caption（`editMessageCaption`），改不了文字。
 - 只发文字的通道（`links: true`）原样显示链接即可，飞书这类把正文按 Markdown 渲染的通道，链接本身就是可点的。
 

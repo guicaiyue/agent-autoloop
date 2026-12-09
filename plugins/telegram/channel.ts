@@ -109,11 +109,25 @@ function blocks(card: Card, omit?: string, show: (url: string) => string = (url)
   if (words) parts.push(escape(cut(words, 1500)));
   const outcome = outcomeOf(card);
   if (card.state !== "open" && outcome) parts.push(`<blockquote>${escape(cut(outcome, 120))}</blockquote>`);
-  if (card.link) parts.push(card.link);
+  // Said the way a phone can open it, like every other link in the words: a card naming a LAN address opens nothing there.
+  if (card.link) parts.push(show(card.link));
   return parts;
 }
 
-function buttons(card: Card) {
+/** A row of inline buttons: an answer comes back as data, a page opens by URL. */
+type Button = { text: string; callback_data: string } | { text: string; url: string };
+type Row = Button[];
+
+/**
+ * The console page this install can be read at, if it wrote one down: only an http(s) address is a button, because that
+ * is all Telegram opens. A LAN spelling would open nothing on a phone, so what goes in the config has to be the public one.
+ */
+function consolePage(base?: string): string | null {
+  const clean = (base ?? "").replace(/\/+$/, "");
+  return /^https?:\/\//.test(clean) ? `${clean}/#/cards` : null;
+}
+
+function buttons(card: Card, consoleBase?: string): Row[] {
   const notice = card.kind === "notice";
   // Two to four short options read faster side by side; anything else keeps one button to a row.
   const options = card.options.map((option, index) => ({
@@ -122,29 +136,36 @@ function buttons(card: Card) {
   }));
   const tight =
     !notice && options.length >= 2 && options.length <= 4 && card.options.every((option) => [...option].length <= 5);
-  const rows = tight
-    ? options.reduce<{ text: string; callback_data: string }[][]>((all, option, index) => {
+  const rows: Row[] = tight
+    ? options.reduce<Row[]>((all, option, index) => {
         if (index % 2 === 0) all.push([option]);
         else all[all.length - 1].push(option);
         return all;
       }, [])
     : options.map((option) => [option]);
-  if (card.state === "open")
+  if (card.state === "open") {
     rows.push([{ text: notice ? "✍️ 说明" : "✍️ 自己写", callback_data: `${notice ? "wn" : "w"}:${card.id}` }]);
+    // 点了开浏览器读这一页，而不是回到聊天里作答——所以是 url 而不是 callback_data（2026-12-09 加）。
+    const page = consolePage(consoleBase);
+    if (page) rows.push([{ text: "🖥 打开看板", url: page }]);
+  }
   return rows;
 }
 
-export function render(card: Card, show?: (url: string) => string) {
+export function render(card: Card, show?: (url: string) => string, consoleBase?: string) {
   // One line break between blocks, not two: a blank line is a paragraph gap in Telegram, and three of those make one
   // card taller than two cards should be. The heading's weight and the result's quote bar already divide it.
-  return { text: fit(blocks(card, undefined, show).join("\n")), keyboard: card.state === "open" ? buttons(card) : [] };
+  return {
+    text: fit(blocks(card, undefined, show).join("\n")),
+    keyboard: card.state === "open" ? buttons(card, consoleBase) : [],
+  };
 }
 
 /** The same card as a picture's caption: the line that became the picture isn't said again, and 1024 is the cap. */
-function captionOf(card: Card, omit?: string, show?: (url: string) => string) {
+function captionOf(card: Card, omit?: string, show?: (url: string) => string, consoleBase?: string) {
   return {
     caption: fit(blocks(card, omit, show).join("\n"), CAPTION),
-    keyboard: card.state === "open" ? buttons(card) : [],
+    keyboard: card.state === "open" ? buttons(card, consoleBase) : [],
   };
 }
 
@@ -159,6 +180,11 @@ type Options = {
    * it by. Uploading and the odd old card use the LAN address; what a person reads has to be the public one.
    */
   media?: { public?: string; local?: string | string[] };
+  /**
+   * The console a person reads these cards in, as a phone opens it. A card that is still open gets a 「打开看板」 button
+   * pointing at `#/cards` — the LAN spelling would open nothing on a phone, so this has to be the public one.
+   */
+  console?: string;
 };
 
 /** A tunnel through an HTTP proxy: what the request then runs on, already connected to the far end. */
@@ -199,7 +225,7 @@ function bodyOf(response: import("node:http").IncomingMessage): Promise<string> 
 }
 
 export default async function telegram({ hub, options, log, signal }: ChannelContext) {
-  const { bot, chat, proxy: proxyUrl, api, media } = options as Options;
+  const { bot, chat, proxy: proxyUrl, api, media, console: consoleUrl } = options as Options;
   if (!bot) throw new Error("Telegram 通道要在 config.json 写 bot（机器人令牌）");
   if (chat === undefined || chat === "")
     throw new Error("Telegram 通道要在 config.json 写 chat（机器人发到的会话 id）");
@@ -209,6 +235,8 @@ export default async function telegram({ hub, options, log, signal }: ChannelCon
   const publicBase = without(media?.public);
   const locals = [media?.local ?? []].flat().map(without).filter(Boolean);
   const localBase = locals[0] ?? "";
+  /** The console a person reads these cards in (see `consolePage`), said the way the config wrote it. */
+  const consoleBase = without(consoleUrl);
 
   /**
    * The address a person reads: a link only this network reaches is replaced by the name the internet knows it by, or a
@@ -316,7 +344,7 @@ export default async function telegram({ hub, options, log, signal }: ChannelCon
     const bytes = await capped(got, MEDIA_LIMIT);
     const field = type.startsWith("image/") ? "photo" : type.startsWith("video/") ? "video" : "document";
     const filename = decodeURIComponent(new URL(link).pathname.split("/").pop() || field);
-    const { caption, keyboard } = captionOf(card, link, show);
+    const { caption, keyboard } = captionOf(card, link, show, consoleBase);
     const { body, contentType } = multipart(
       {
         chat_id: String(chat),
@@ -357,7 +385,7 @@ export default async function telegram({ hub, options, log, signal }: ChannelCon
         log(`card ${card.id}: attachment not sent (${error}); the link goes as text: ${show(link)}`);
       }
     }
-    const { text, keyboard } = render(card, show);
+    const { text, keyboard } = render(card, show, consoleBase);
     const message = await call("sendMessage", {
       chat_id: chat,
       text,
@@ -376,7 +404,7 @@ export default async function telegram({ hub, options, log, signal }: ChannelCon
 
   /** A picture has no text to edit: its words live in the caption, which is all a later version can change. */
   async function asCaption(ref: string, card: Card) {
-    const { caption } = captionOf(card, attachmentIn(card.text) ?? undefined, show);
+    const { caption } = captionOf(card, attachmentIn(card.text) ?? undefined, show, consoleBase);
     await call("editMessageCaption", {
       chat_id: chat,
       message_id: Number(ref),
@@ -390,7 +418,7 @@ export default async function telegram({ hub, options, log, signal }: ChannelCon
 
   async function update(ref: string, card: Card) {
     if (sent.get(Number(ref))?.media) return asCaption(ref, card);
-    const { text } = render(card, show);
+    const { text } = render(card, show, consoleBase);
     try {
       await call("editMessageText", {
         chat_id: chat,
