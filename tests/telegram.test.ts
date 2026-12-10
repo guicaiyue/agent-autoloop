@@ -278,15 +278,11 @@ test("a card that fits no option offers an answer box, and what's typed in it an
 });
 
 test("a heads-up settles on the note someone types, not instead of it", { timeout: 20_000 }, async () => {
-  const api = await botApi({
-    firstMessage: 199,
-    updates: [
-      { update_id: 1, message: { text: "清了 3 GB", from: { id: 999 }, reply_to_message: { message_id: 200 } } },
-    ],
-  });
+  const api = await botApi({ firstMessage: 199 });
   const stop = new AbortController();
   const answers: unknown[][] = [];
   let welcome: Card | null = { ...base, kind: "notice", options: ["已处理"] };
+  let reported = 0;
   const hub = {
     async nextCard() {
       if (welcome) return { card: welcome };
@@ -294,6 +290,7 @@ test("a heads-up settles on the note someone types, not instead of it", { timeou
       return { card: null };
     },
     async delivered() {
+      reported += 1;
       return {};
     },
     async failed() {
@@ -305,12 +302,25 @@ test("a heads-up settles on the note someone types, not instead of it", { timeou
       return { changed: true };
     },
   };
-  await telegram({
+  const running = telegram({
     hub: hub as any,
     options: { bot: "1:t", chat: 42, api: api.url },
     log: () => {},
     signal: stop.signal,
   });
+  // The note replies to the card's message, so that message has to exist and be known before the note is read: an update
+  // brought before it is dropped, and the poll hands it out only once.
+  await eventually(() => reported > 0, 3000, stop);
+  api.updates.push({
+    update_id: 1,
+    message: { text: "清了 3 GB", from: { id: 999 }, reply_to_message: { message_id: 200 } },
+  });
+  try {
+    await eventually(() => answers.length === 1, 5000, stop);
+  } finally {
+    stop.abort();
+    await running;
+  }
   welcome = null;
   api.close();
   assert.deepEqual(answers, [[5, { choice: 0, text: "清了 3 GB", by: "999", ref: "200" }]]);
@@ -348,18 +358,11 @@ test("a send the Bot API refuses is reported as failed, not as delivered", { tim
 });
 
 test("a button press and a reply to the card both answer it, and nothing else does", { timeout: 20_000 }, async () => {
-  const api = await botApi({
-    firstMessage: 299,
-    updates: [
-      { update_id: 1, callback_query: { id: "q", data: "c:5:1", from: { id: 999 }, message: { message_id: 300 } } },
-      { update_id: 2, message: { text: "好", from: { id: 999 }, reply_to_message: { message_id: 300 } } },
-      { update_id: 3, message: { text: "6", from: { id: 999 }, reply_to_message: { message_id: 300 } } },
-      { update_id: 4, message: { text: "随便说一句", from: { id: 999 } } },
-    ],
-  });
+  const api = await botApi({ firstMessage: 299 });
   const stop = new AbortController();
   const answers: unknown[][] = [];
   let welcome: Card | null = base;
+  let reported = 0;
   const hub = {
     async nextCard() {
       const card = welcome;
@@ -369,6 +372,7 @@ test("a button press and a reply to the card both answer it, and nothing else do
       return { card: null };
     },
     async delivered() {
+      reported += 1;
       return {};
     },
     async failed() {
@@ -384,8 +388,17 @@ test("a button press and a reply to the card both answer it, and nothing else do
   const sending = [
     telegram({ hub: hub as any, options: { bot: "1:t", chat: 42, api: api.url }, log: () => {}, signal: stop.signal }),
   ];
+  // Every update below names the card's message, so the card has to have been sent before they are read: an update
+  // brought earlier is dropped, and the poll hands each one out once.
+  await eventually(() => reported > 0, 3000, stop);
+  api.updates.push(
+    { update_id: 1, callback_query: { id: "q", data: "c:5:1", from: { id: 999 }, message: { message_id: 300 } } },
+    { update_id: 2, message: { text: "好", from: { id: 999 }, reply_to_message: { message_id: 300 } } },
+    { update_id: 3, message: { text: "6", from: { id: 999 }, reply_to_message: { message_id: 300 } } },
+    { update_id: 4, message: { text: "随便说一句", from: { id: 999 } } },
+  );
   try {
-    await eventually(() => answers.length >= 1, 5000, stop);
+    await eventually(() => answers.length >= 3, 5000, stop);
   } finally {
     stop.abort();
     await Promise.all(sending);
