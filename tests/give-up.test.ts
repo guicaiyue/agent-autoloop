@@ -1,5 +1,6 @@
 // A give-up card belongs to the round that gave up, not to the rule for ever: failure cases — the card stays open after the
-// rule runs again, a round that runs again leaves two open, or the card of the round that just gave up is the one closed.
+// rule runs again, a round that runs again leaves two open, the card of the round that just gave up is the one closed, or a
+// rule that runs in parallel has one subject's round clear another subject's card.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -11,9 +12,13 @@ import { invariants } from "../sim/invariants.ts";
 const env = { secret: "give-up", publicUrl: "https://hub.test" };
 const fixture = JSON.parse(readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8"));
 // 巡检 comes round every five minutes by itself: the round that gives up and the one after it are both the clock's, as in
-// the report, so a rule that keeps running needs no event from outside to show the old card wrong.
+// the report, so a rule that keeps running needs no event from outside to show the old card wrong. 意见 runs in parallel,
+// where every event's subject is a thread of its own.
 const rules = parseRules(
-  JSON.stringify({ ...fixture, rules: fixture.rules.filter((rule: { name: string }) => rule.name === "巡检") }),
+  JSON.stringify({
+    ...fixture,
+    rules: fixture.rules.filter((rule: { name: string }) => ["巡检", "意见"].includes(rule.name)),
+  }),
   0,
   "UTC",
 );
@@ -65,6 +70,9 @@ function hub() {
 /** The cards saying this rule wouldn't try again by itself, whether open or closed. */
 const giveUps = (it: ReturnType<typeof hub>, rule: string) =>
   it.cards().filter((card) => card.rule === rule && /^run:\d+:stopped$/.test(card.key));
+
+/** An event of 意见, which runs in parallel: its subject is a thread of its own. */
+const note = (n: number) => ({ id: `feedback:${n}`, type: "feedback.new", subject: `#${n}` });
 
 /** The first round the clock brings, from its scheduled moment to a claim. */
 function firstRound(it: ReturnType<typeof hub>) {
@@ -132,5 +140,29 @@ test("a next round with nothing to do closes the old card without calling it don
     cards.map((card) => [card.key, card.state, card.result]),
     [[`run:${gaveUp.run}:stopped`, "closed", `已由 #${next.run} 接管`]],
   );
+  it.check();
+});
+
+test("another subject's round does not clear the card of a thread that gave up", () => {
+  const it = hub();
+  it.act("ingest", "app", note(1));
+  const gaveUp = it.giveUp(it.claim()!);
+  const card = giveUps(it, "意见");
+  assert.deepEqual(
+    card.map((c) => [c.key, c.lane, c.state]),
+    [[`run:${gaveUp.run}:stopped`, "#1", "open"]],
+  );
+
+  it.act("ingest", "app", note(2));
+  const other = it.claim()!;
+  assert.equal(it.run(other.run).lane, "#2", "a parallel rule gives every subject its own thread");
+  it.act("finish", other.run, other.token, { outcome: "done", summary: "第 2 条改好了" });
+
+  assert.deepEqual(
+    giveUps(it, "意见").map((c) => [c.lane, c.state]),
+    [["#1", "open"]],
+    "another subject's round says nothing about this thread",
+  );
+  assert.equal(it.run(other.run).state, "done", "the other thread's round did finish");
   it.check();
 });
