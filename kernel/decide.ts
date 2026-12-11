@@ -149,12 +149,23 @@ function closeOpen(draft: Draft, matches: (key: string) => boolean, result: stri
   for (const card of open) closeCard(draft, card, result);
 }
 
-/** Once it's stopped, nothing should still say it will try again, or that it may still be going. */
+/** Once it's stopped, nothing should still say it will try again, or that it may still be going. The give-up card this round
+ * makes comes after this, so it isn't closed here; a later round of the same rule closes it (`closeTakenOver`). */
 const closeStopped = (draft: Draft, run: number, result: string) =>
   closeOpen(draft, (key) => key === `run:${run}:failing` || key === `run:${run}:unknown`, result);
 
 const closeOffline = (draft: Draft, worker: string) =>
   closeOpen(draft, (key) => key.startsWith(`worker:${worker}:offline:`), "连上了");
+
+/** A give-up card says a thread won't be tried again by itself; a later round on that same thread is that being taken back, so
+ * the card of the round it gave up on closes. The lane is part of the match: a rule with `parallel` gives every event's
+ * subject a thread of its own, and another subject's round says nothing about this one. Its own round's card is what a
+ * stopped round is saying, and that one stays. */
+function closeTakenOver(draft: Draft, run: Row, result: string) {
+  const own = `run:${run.id}:stopped`;
+  const before = rows(draft.view, "cards", { state: "open", rule: run.rule, lane: run.lane });
+  for (const card of before) if (card.key !== own && /^run:\d+:stopped$/.test(card.key)) closeCard(draft, card, result);
+}
 
 /** Whether a new stamp would tell nothing this one doesn't. One in the future means a clock was set back: it gets redone. */
 function justSeen({ now }: Draft, row?: Row) {
@@ -363,6 +374,8 @@ function stopRun(draft: Draft, run: Row, why: string, summary: string, words: st
   put(draft, "runs", run.id, { state: "cancelled", finished_at: draft.at, summary });
   clearFiredTimers(draft, run);
   closeStopped(draft, run.id, summary);
+  // This round is the rule giving up again, so what an earlier round gave up on is answered by it; its own card comes after.
+  closeTakenOver(draft, run, `已由 #${run.id} 接管`);
   notify(draft, `run:${run.id}:${why}`, run.rule, words, threadOf(run));
 }
 
@@ -473,6 +486,8 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const summary = result.summary ?? "";
   const rejected: Rejected[] = [];
   put(draft, "runs", id, { state: result.outcome, finished_at: draft.at, summary, error: null, cancel_at: null });
+  // Whatever went before says this rule won't try again by itself, and this round is it trying again: that card is answered.
+  closeTakenOver(draft, run, result.outcome === "done" ? `已由 #${id} 接管并跑成` : `已由 #${id} 接管`);
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
   closeOpen(draft, (key) => key === `run:${id}:unknown`, "结果回来了");
   const eventIds = eventsOf(draft.view, id).map((event) => event.id);
