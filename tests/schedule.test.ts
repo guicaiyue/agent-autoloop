@@ -1,7 +1,8 @@
 // The clock's events. Failure cases: a schedule fires when it isn't due, twice for one moment, or on a schedule that has
 // just been changed; a hub asleep through several runs each of them (only the latest is owed) or none; a timer fires early,
-// twice, or doesn't wake its own thread in its session; writing the same key makes a second timer; cancelling leaves it; a
-// fired timer stops a new one being set under its key; a fired check doesn't name the event the source posted, or stops
+// twice, or doesn't wake its own thread in its session; writing the same key makes a second timer; cancelling leaves it; an
+// owner-stopped check round hands its check on without what it was for; a fired timer stops a new one being set under its
+// key; a fired check doesn't name the event the source posted, or stops
 // naming it once a check is set by a check round; a bad rules file stops the hub or isn't told; told every tick, or
 // the card stays after it's fixed; a rules file that is gone stops the hub, or isn't picked up when it's moved back, or
 // brings back a card the owner closed at every tick.
@@ -164,7 +165,7 @@ test("a run's look-again fires once at its time, on its thread, in its session, 
   );
 });
 
-test("cancelling a queued timer run removes its fired timer from the live projection", () => {
+test("a queued check round the owner stops leaves the check to the next round on its lane", () => {
   clean();
   ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
   const job = claim("w1", at(0))!;
@@ -178,8 +179,131 @@ test("cancelling a queued timer run removes its fired timer from the live projec
   tick(at(60));
   assert.equal(all("SELECT id FROM timers WHERE event_id IS NOT NULL").length, 1);
   const queued = one<{ id: number }>("SELECT id FROM runs WHERE rule = '意见' AND state = 'queued'")!;
+  const fired = all("SELECT id FROM events WHERE type = 'timer.due'").length;
   cancel(queued.id, at(61));
-  assert.equal(all("SELECT id FROM timers").length, 0);
+  tick(at(62));
+  assert.equal(
+    all("SELECT id FROM events WHERE type = 'timer.due'").length,
+    fired,
+    "a check the owner's stop left behind doesn't come due again",
+  );
+  ingest("app", { id: "2", type: "feedback.new", subject: "#1" }, at(63));
+  const next = claim("w1", at(63))!;
+  assert.equal(next.rule.name, "意见");
+  assert.deepEqual(
+    next.context.events.map((event) => event.type),
+    ["timer.due", "feedback.new"],
+    "the check the stopped round was woken by comes along",
+  );
+  assert.deepEqual(
+    next.context.timers.map((timer) => [timer.key, timer.about, timer.events]),
+    [["recheck", "看原站恢复了没有", ["1"]]],
+    "with what it was for, and the source's event it was set from",
+  );
+});
+
+test("a claimed check round the owner stops leaves the check to the next round on its lane", () => {
+  clean();
+  ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
+  const job = claim("w1", at(0))!;
+  finish(
+    job.run,
+    job.token,
+    { outcome: "done", later: [{ key: "recheck", at: new Date(at(60)).toISOString(), about: "看原站恢复了没有" }] },
+    at(1),
+  );
+  keepWorkersHere(at(59));
+  tick(at(60));
+  const review = claim("w1", at(61))!;
+  assert.equal(review.rule.name, "意见");
+  cancel(review.run, at(62));
+  finish(review.run, review.token, { outcome: "cancelled" }, at(63));
+  ingest("app", { id: "2", type: "feedback.new", subject: "#1" }, at(64));
+  const next = claim("w1", at(64))!;
+  assert.equal(next.rule.name, "意见");
+  assert.deepEqual(
+    next.context.timers.map((timer) => [timer.key, timer.about, timer.events]),
+    [["recheck", "看原站恢复了没有", ["1"]]],
+    "the next round sees the check the stopped one was woken by",
+  );
+});
+
+test("only the owner's stop hands a fired check on: ending, giving up and a lost rule start clean", () => {
+  // 正常结束的一轮用掉了它的复查，下一轮不该再看到。
+  clean();
+  ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
+  const job = claim("w1", at(0))!;
+  finish(
+    job.run,
+    job.token,
+    { outcome: "done", later: [{ key: "recheck", at: new Date(at(60)).toISOString(), about: "看原站恢复了没有" }] },
+    at(1),
+  );
+  keepWorkersHere(at(59));
+  tick(at(60));
+  const fired = all("SELECT id FROM events WHERE type = 'timer.due'").length;
+  const done = claim("w1", at(61))!;
+  assert.equal(done.rule.name, "意见");
+  finish(done.run, done.token, { outcome: "done" }, at(62));
+  assert.equal(all("SELECT id FROM timers").length, 0, "a round that ended on its own leaves no check behind");
+  tick(at(63));
+  assert.equal(
+    all("SELECT id FROM events WHERE type = 'timer.due'").length,
+    fired,
+    "and the fired check doesn't come due again",
+  );
+
+  // 连续失败停的一轮是从头开始，下一轮不该接手它的复查。
+  clean();
+  ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
+  const first = claim("w1", at(0))!;
+  finish(
+    first.run,
+    first.token,
+    { outcome: "done", later: [{ key: "recheck", at: new Date(at(60)).toISOString(), about: "看原站恢复了没有" }] },
+    at(1),
+  );
+  keepWorkersHere(at(59));
+  tick(at(60));
+  let review = claim("w1", at(61))!;
+  let now = at(61);
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    finish(review.run, review.token, { outcome: "failed", error: "没跑成" }, now);
+    if (attempt < 10) {
+      now += Math.min(5 * 2 ** (attempt - 1), 60) * 60_000;
+      review = claim("w1", now)!;
+    }
+  }
+  assert.equal(one<{ state: string }>("SELECT state FROM runs WHERE id = ?", [review.run])!.state, "cancelled");
+  assert.equal(all("SELECT id FROM timers").length, 0, "giving up doesn't hand a check on");
+  ingest("app", { id: "2", type: "feedback.new", subject: "#1" }, now + 1);
+  assert.deepEqual(claim("w1", now + 1)!.context.timers, []);
+
+  // 规则被删掉停的一轮也是从头开始。
+  clean();
+  ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
+  const lost = claim("w1", at(0))!;
+  finish(
+    lost.run,
+    lost.token,
+    { outcome: "done", later: [{ key: "recheck", at: new Date(at(60)).toISOString(), about: "看原站恢复了没有" }] },
+    at(1),
+  );
+  keepWorkersHere(at(59));
+  tick(at(60));
+  const before = readFileSync(rulesFile, "utf8");
+  const changed = JSON.parse(before);
+  changed.rules = changed.rules.filter((rule: { name: string }) => rule.name !== "意见");
+  writeFileSync(rulesFile, JSON.stringify(changed));
+  try {
+    tick(at(61));
+    assert.equal(all("SELECT id FROM timers").length, 0, "a lost rule doesn't hand a check on");
+  } finally {
+    writeFileSync(rulesFile, before);
+    reloadRules();
+  }
+  ingest("app", { id: "2", type: "feedback.new", subject: "#1" }, at(62));
+  assert.deepEqual(claim("w1", at(62))!.context.timers, []);
 });
 
 test("the same key moves a timer; another thread has its own; a run sees what's waiting and can cancel it", () => {

@@ -404,7 +404,10 @@ function claimNext(draft: Draft, worker: string, claim: string) {
 }
 
 function clearFiredTimers(draft: Draft, run: Row) {
-  // A fired timer supplies context to its queued/retrying run; keep it until no future claim can need that context.
+  // A fired timer supplies context to its queued/retrying run; keep it until no future claim can need that context. A round
+  // stopped by the owner is the exception: takeOnStopped hands its events to the next round on the thread, and that round
+  // needs the fired timer row to get the `about` and the source's ids back (jobOf reads them through the event link). It is
+  // cleared when the round that took them on ends, so a fired row never means a check is still waiting.
   // The facts log retains the full timer row and its event link after this projection entry is removed.
   const eventIds = eventsOf(draft.view, run.id).map((event) => event.id);
   if (!eventIds.length) return;
@@ -580,13 +583,14 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   let rejected: Rejected[] = [];
   // Told to stop, one that failed first has stopped all the same: trying again would start what the owner ended.
   if (result.outcome === "cancelled" || (result.outcome === "failed" && run.cancel_at)) {
-    // `cancel_at` stays: it marks a stop the owner asked for, and the next round on this thread takes on its events.
+    // `cancel_at` stays: it marks a stop the owner asked for, and the next round on this thread takes on its events. The
+    // fired timer row stays with it (the queued cancel below does the same), so that round still sees the check's `about`
+    // and events; clearFiredTimers runs when the round that took them on ends.
     put(draft, "runs", id, {
       state: "cancelled",
       finished_at: draft.at,
       summary: result.summary ?? "",
     });
-    clearFiredTimers(draft, run);
     closeStopped(draft, id, "已停止");
   } else if (result.outcome === "failed") rejected = retryLater(draft, run, result);
   else rejected = applyReceipt(draft, run, result);
@@ -877,7 +881,6 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     if (!run) throw new NotFound("没有这一轮");
     if (run.state === "queued") {
       put(draft, "runs", id, { state: "cancelled", finished_at: draft.at, cancel_at: draft.at });
-      clearFiredTimers(draft, run);
       closeStopped(draft, id, "已停止");
     } else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
     else throw new InputError("这一轮已经结束了");
