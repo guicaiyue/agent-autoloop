@@ -137,6 +137,26 @@ function settleSession(draft: Draft, run: Row) {
     put(draft, "runs", run.id, nulls("session", "resume"));
   } else if (session !== carried) put(draft, "runs", run.id, { resume: session });
 }
+
+/** A round the owner stopped left the events it was given undone, and nothing else will pick them up. The next round on
+ * that thread takes them on, so the work isn't dropped: the stopped round keeps its own links (`why` still tells what it
+ * had), and the same events are handed to the new round. `cancel_at` is the mark of the owner's own stop, kept after the
+ * round ends: a round that gave up after failing, or whose rule went, is done with its events on purpose (`从头开始`), and
+ * a round in doubt may still be running them, so the walk stops at either. */
+function takeOnStopped(draft: Draft, run: Row) {
+  const earlier = rows(draft.view, "runs", { rule: run.rule, lane: run.lane })
+    .filter((other) => other.id < run.id)
+    .sort((a, b) => b.id - a.id);
+  const linked = new Set(rows(draft.view, "run_events", { run_id: run.id }).map((link) => link.event_id));
+  for (const other of earlier) {
+    if (other.state !== "cancelled" || other.cancel_at === null) break;
+    for (const link of rows(draft.view, "run_events", { run_id: other.id })) {
+      if (linked.has(link.event_id)) continue;
+      put(draft, "run_events", `${run.id}:${link.event_id}`, { run_id: run.id, event_id: link.event_id });
+      linked.add(link.event_id);
+    }
+  }
+}
 const hopsOf = (draft: Draft, run: Row) => Math.max(0, ...eventsOf(draft.view, run.id).map((event) => event.hops ?? 0));
 
 function closeCard(draft: Draft, card: Row, result: string, by: string | null = null, note: string | null = null) {
@@ -374,6 +394,7 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   if (!held) {
     assignQueued(draft, run);
     settleSession(draft, draft.view.get("runs", run.id)!);
+    takeOnStopped(draft, draft.view.get("runs", run.id)!);
   }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
@@ -559,11 +580,11 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   let rejected: Rejected[] = [];
   // Told to stop, one that failed first has stopped all the same: trying again would start what the owner ended.
   if (result.outcome === "cancelled" || (result.outcome === "failed" && run.cancel_at)) {
+    // `cancel_at` stays: it marks a stop the owner asked for, and the next round on this thread takes on its events.
     put(draft, "runs", id, {
       state: "cancelled",
       finished_at: draft.at,
       summary: result.summary ?? "",
-      cancel_at: null,
     });
     clearFiredTimers(draft, run);
     closeStopped(draft, id, "已停止");
@@ -855,7 +876,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     const run = draft.view.get("runs", id);
     if (!run) throw new NotFound("没有这一轮");
     if (run.state === "queued") {
-      put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });
+      put(draft, "runs", id, { state: "cancelled", finished_at: draft.at, cancel_at: draft.at });
       clearFiredTimers(draft, run);
       closeStopped(draft, id, "已停止");
     } else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
