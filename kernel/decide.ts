@@ -76,6 +76,7 @@ export function decide(view: View, input: Input, now: number, env: Environment):
   const rules = configuration(view);
   const draft: Draft = { view: view.fork(), seq: view.seq + 1, type, now, at: iso(now), env, rules, changes: [] };
   const value = HANDLERS[type](draft, ...args);
+  closeRulesGone(draft);
   // With nothing changed nothing new can come due, and what only the clock changes has a deadline of its own to bring a tick.
   if (!draft.changes.length && type !== "tick") return { facts: [], value };
   const due = deadlines(draft.view, now);
@@ -147,6 +148,21 @@ function closeCard(draft: Draft, card: Row, result: string, by: string | null = 
 function closeOpen(draft: Draft, matches: (key: string) => boolean, result: string) {
   const open = rows(draft.view, "cards", { state: "open" }).filter((card) => matches(card.key));
   for (const card of open) closeCard(draft, card, result);
+}
+
+/** A rule lives in rules.json, which anyone can edit by hand, so nothing at the moment it goes can be counted on to close
+ * the cards its rounds left. Every decide reads the rules it has now instead: a card saying its round won't be tried again,
+ * or was stopped, has no round of that rule left to close it once the rule is deleted or renamed, so this closes it here.
+ * Only those: a card of a round still in doubt is answered by that round's result, and the card saying a queued round was
+ * dropped because its rule is gone is made by the change itself and still has to reach the owner. */
+function closeRulesGone(draft: Draft) {
+  // Read from the view, not `draft.rules`: the change being decided can be the one that takes the rule away.
+  const rules = configuration(draft.view);
+  if (!rules) return;
+  for (const card of rows(draft.view, "cards", { state: "open" })) {
+    if (!/^run:\d+:(?:failing|stopped)$/.test(card.key) || !card.rule || ruleOf(rules, card.rule)) continue;
+    closeCard(draft, card, `规则「${card.rule}」已删除或改名，这一轮的卡结案`);
+  }
 }
 
 /** Once it's stopped, nothing should still say it will try again, or that it may still be going. The give-up card this round
