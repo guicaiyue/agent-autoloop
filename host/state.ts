@@ -235,7 +235,8 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
       link: run.link ?? "",
       session: run.session,
       usage: run.usage ? JSON.parse(run.usage) : null,
-      stopping: run.cancel_at !== null,
+      // `cancel_at` is kept on a stopped run as the mark of the owner's own stop, so a round that already ended isn't stopping.
+      stopping: run.state !== "cancelled" && run.cancel_at !== null,
       manual: Boolean(run.manual),
       events: all<Row>(EVENTS_OF_RUN, [run.id]),
     })),
