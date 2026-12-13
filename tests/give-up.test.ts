@@ -1,7 +1,8 @@
 // A give-up card belongs to the round that gave up, not to the rule for ever: failure cases — the card stays open after the
 // rule runs again, a round that runs again leaves two open, the card of the round that just gave up is the one closed, or a
 // rule that runs in parallel has one subject's round clear another subject's card, or a round coming back late, older than
-// the one that gave up, clears that newer round's card.
+// the one that gave up, clears that newer round's card, or the rule is deleted or renamed and no round of it is left to
+// close the card, or a rule that is still there has its cards closed as if it were gone.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -193,5 +194,38 @@ test("an older round that gives up late leaves the newer round's card open", () 
   it.act("finish", old.run, old.token, { outcome: "failed", error: "没登录" });
   const card = giveUps(it, "巡检").find((one) => one.key === `run:${newer.run}:stopped`)!;
   assert.deepEqual([card.state, card.result], ["open", null], "更新那一轮的放弃没有被更老的轮次接管");
+  it.check();
+});
+
+/** The same rules with one taken out, as someone editing rules.json by hand leaves them. */
+function ruleDeleted(name: string) {
+  const without = structuredClone(rules);
+  without.rules = without.rules.filter((rule) => rule.name !== name);
+  return without;
+}
+
+test("a card about a round whose rule is gone is closed with why", () => {
+  const it = hub();
+  const gaveUp = it.giveUp(firstRound(it));
+  it.act("rules", ruleDeleted("巡检"));
+  const cards = giveUps(it, "巡检");
+  assert.deepEqual(
+    cards.map((card) => [card.key, card.state, card.result]),
+    [[`run:${gaveUp.run}:stopped`, "closed", "规则「巡检」已删除或改名，这一轮的卡结案"]],
+  );
+  it.check();
+});
+
+test("a card about a round of a rule that is still there stays open", () => {
+  const it = hub();
+  const gaveUp = it.giveUp(firstRound(it));
+  // Another rule going away says nothing about this card: its own rule is still there to run again.
+  it.act("rules", ruleDeleted("意见"));
+  it.tick();
+  const cards = giveUps(it, "巡检");
+  assert.deepEqual(
+    cards.map((card) => [card.key, card.state, card.result]),
+    [[`run:${gaveUp.run}:stopped`, "open", null]],
+  );
   it.check();
 });
