@@ -160,11 +160,16 @@ const closeOffline = (draft: Draft, worker: string) =>
 /** A give-up card says a thread won't be tried again by itself; a later round on that same thread is that being taken back, so
  * the card of the round it gave up on closes. The lane is part of the match: a rule with `parallel` gives every event's
  * subject a thread of its own, and another subject's round says nothing about this one. Its own round's card is what a
- * stopped round is saying, and that one stays. */
+ * stopped round is saying, and that one stays. Only rounds older than this one were taken over by it: a round can come back
+ * after a newer one gave up (its worker dropped, or an old round was picked up again), and closing that newer card would
+ * hide a give-up that still stands. */
 function closeTakenOver(draft: Draft, run: Row, result: string) {
-  const own = `run:${run.id}:stopped`;
   const before = rows(draft.view, "cards", { state: "open", rule: run.rule, lane: run.lane });
-  for (const card of before) if (card.key !== own && /^run:\d+:stopped$/.test(card.key)) closeCard(draft, card, result);
+  for (const card of before) {
+    // A give-up notice names its round in the key; the round's id is what tells older from newer.
+    const gaveUp = Number(/^run:(\d+):stopped$/.exec(card.key)?.[1]);
+    if (gaveUp < run.id) closeCard(draft, card, result);
+  }
 }
 
 /** Whether a new stamp would tell nothing this one doesn't. One in the future means a clock was set back: it gets redone. */

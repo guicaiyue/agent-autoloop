@@ -1,6 +1,7 @@
 // A give-up card belongs to the round that gave up, not to the rule for ever: failure cases — the card stays open after the
 // rule runs again, a round that runs again leaves two open, the card of the round that just gave up is the one closed, or a
-// rule that runs in parallel has one subject's round clear another subject's card.
+// rule that runs in parallel has one subject's round clear another subject's card, or a round coming back late, older than
+// the one that gave up, clears that newer round's card.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -164,5 +165,33 @@ test("another subject's round does not clear the card of a thread that gave up",
     "another subject's round says nothing about this thread",
   );
   assert.equal(it.run(other.run).state, "done", "the other thread's round did finish");
+  it.check();
+});
+
+test("an older round that gives up late leaves the newer round's card open", () => {
+  const it = hub();
+  // The clock's round fails nine times, then goes quiet on its tenth go.
+  let old = firstRound(it);
+  for (let failure = 1; failure < ATTEMPTS; failure++) {
+    it.act("finish", old.run, old.token, { outcome: "failed", error: "没登录" });
+    it.pass(61);
+    const again = it.claim()!;
+    assert.equal(again.run, old.run, "没到十次就还是同一轮");
+    old = again;
+  }
+  // Its worker stops reporting this run while still answering the hub: the lease runs out and the round is in doubt.
+  it.act("heartbeat", "w1", [old.run]);
+  it.pass(6);
+  it.act("heartbeat", "w1", []);
+  it.tick();
+  assert.equal(it.run(old.run).state, "unknown");
+  // The clock's next round is claimed while the old one is still out, and gives up first.
+  const newer = it.claim()!;
+  assert.ok(newer.run > old.run, "时钟带来的是更新的一轮");
+  it.giveUp(newer);
+  // The old round comes back with its tenth failure: it gives up too, but it is the older of the two.
+  it.act("finish", old.run, old.token, { outcome: "failed", error: "没登录" });
+  const card = giveUps(it, "巡检").find((one) => one.key === `run:${newer.run}:stopped`)!;
+  assert.deepEqual([card.state, card.result], ["open", null], "更新那一轮的放弃没有被更老的轮次接管");
   it.check();
 });
