@@ -169,7 +169,7 @@ async function work(call: Call) {
   for (;;) {
     if (!whose(services.view(), "worker", token)) throw new AuthError("密钥已失效");
     const wantsWork = !request.signal.aborted && url.searchParams.get("capacity") !== "0";
-    const job = wantsWork ? act(call, "claimNext", worker, claim) : null;
+    const job = wantsWork ? act(call, "claimNext", worker, claim, url.searchParams.get("restore") === "1") : null;
     const cancel = cancels(services.view(), worker);
     if (job || cancel.length || services.now() >= until || request.signal.aborted) return json({ job, cancel });
     await services.wait(until, request.signal);
@@ -317,7 +317,8 @@ async function route(call: Call): Promise<Response> {
   }
   if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
   if (method === "POST" && action === "started") {
-    act(call, "started", runId, token, await readJson(request));
+    const checked = act(call, "started", runId, token, await readJson(request));
+    if (checked) return json(checked);
     return json({ ok: true });
   }
   if (method === "POST" && action === "result") return json(act(call, "finish", runId, token, await readJson(request)));

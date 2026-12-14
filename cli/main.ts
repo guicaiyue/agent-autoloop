@@ -649,6 +649,10 @@ async function doctor() {
         say(agent.online, `${agent.name}（${agent.worker}）${agent.online ? "在线" : "不在线"}`);
         if (agent.worker === config.worker?.name) {
           const { adapterFor } = await import("../worker/agents.ts");
+          if (agent.restoreOnly === true) {
+            say(process.platform === "linux", "恢复执行位只支持 Linux，接单时核对本机登记");
+            continue;
+          }
           const problem = await adapterFor(agent.use).then(
             (adapter) => adapter.check?.(agent.program) ?? null,
             (error) => String(error.message),
