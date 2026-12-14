@@ -1,8 +1,9 @@
 // rules.json: the sources that may send events, the agents that do the work, the channels that reach the owner, the
 // rules between them and, only to be shown, the scheduled tasks that run elsewhere. A mistake is caught here with a
 // message saying where: at start it stops the hub, later it leaves the old rules running and the owner is told.
+import { safePath } from "./restore.ts";
 import { nextRun, parseCron } from "../kernel/cron.ts";
-import { SCHEDULE, type Rule, type Rules } from "../kernel/rules.ts";
+import { typeMatches, SCHEDULE, type Rule, type Rules } from "../kernel/rules.ts";
 
 export class RulesError extends Error {
   readonly issues: string[];
@@ -83,6 +84,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
     ["cwd", isFolder, FOLDER],
     ["skill", isText, NOT_EMPTY, true],
     ["prompt", isText, NOT_EMPTY, true],
+    ["restore", isObject, "要是一个对象", true],
     ["title", isTitle, "要是字母或数字开头、不含空白的一个词，占位符只能用 {id}、{subject}", true],
     ["group", isText, NOT_EMPTY, true],
     ["parallel", isCount, "要是正整数", true],
@@ -105,7 +107,30 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
   }
   if (!isObject(rule)) return;
   // A plain command needs no words: a script that polls something is an agent too.
-  if (!rule.skill && !rule.prompt && rules.agents[rule.to]?.use !== "command") {
+  if (rule.restore || rules.agents[rule.to]?.use === "local-restore") {
+    const r = rule.restore;
+    const a = rules.agents[rule.to];
+    checkFields(issues, where + " 的 restore ", r, [
+      ["rule", isText, NOT_EMPTY],
+      ["agent", isId, ID_WORDS],
+      ["action", isText, NOT_EMPTY],
+      ["target", (v) => safePath(v as string), "要是安装目录里的相对路径"],
+      ["mode", (v) => v === "0755", "只支持 0755"],
+    ]);
+    if (
+      a?.use !== "local-restore" ||
+      a.access !== "edit" ||
+      a.command ||
+      a.program ||
+      rule.prompt ||
+      rule.skill ||
+      rule.emits ||
+      rule.resume ||
+      !rule.cwd?.startsWith?.("/") ||
+      !safePath(rule.cwd.slice(1))
+    )
+      issues.push(where + "只能用本机恢复执行位的专用接单程序和绝对目录");
+  } else if (!rule.skill && !rule.prompt && rules.agents[rule.to]?.use !== "command") {
     issues.push(`${where}的 skill 和 prompt 至少写一个`);
   }
   if (isObject(rule.emits)) {
@@ -187,6 +212,36 @@ export function parseRules(json: string, now: number, timezone: string): Rules {
   const names = new Set<string>();
   for (const rule of rules.rules) checkRule(issues, rules, rule, names, now);
   if (issues.length) throw new RulesError(issues);
+  for (const rule of rules.rules) {
+    const r = rule.restore;
+    if (!r) continue;
+    const p = rules.rules.find((x) => x.name === r.rule);
+    const agent = rules.agents[rule.to];
+    const source = agent.worker;
+    const type = "source" in rule.when ? rule.when.types[0] : "";
+    if (
+      !p ||
+      p.to !== r.agent ||
+      p.cwd !== rule.cwd ||
+      rules.agents[p.to].worker !== source ||
+      rules.agents[p.to].use !== "command" ||
+      !("source" in p.when) ||
+      p.when.source !== source ||
+      p.when.types.length !== 1 ||
+      p.when.types[0] !== r.action ||
+      r.action.includes("*") ||
+      !("source" in rule.when) ||
+      rule.when.source !== source ||
+      rule.when.types.length !== 1 ||
+      type.includes("*") ||
+      p.emits?.source !== source ||
+      !p.emits.types.includes(type) ||
+      rules.rules.some(
+        (x) => x !== rule && "source" in x.when && x.when.source === source && typeMatches(x.when.types, type),
+      )
+    )
+      issues.push("规则「" + rule.name + "」要独占故障事件，并绑定同一台机器、目录和原动作");
+  }
   const limits = new Map<string, number | undefined>();
   for (const { group, parallel } of rules.rules) {
     if (limits.has(group) && limits.get(group) !== parallel) issues.push(`组「${group}」里的规则 parallel 要一致`);

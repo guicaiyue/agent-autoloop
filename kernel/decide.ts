@@ -1,5 +1,6 @@
 // Everything that can change the hub is decided here: given the view and one input, the facts to record and the answer
 // to give. Time and secrets come in as arguments, so the same input on the same view always decides the same.
+import { reserved, hasReservedEvent, verified } from "./restore.ts";
 import { credential, digest, type Environment } from "./credentials.ts";
 import { latestBefore, nextRun, parseCron } from "./cron.ts";
 import { deadlines, MINUTE, offlineCard, OFFLINE_AFTER, RUN_LEASE, SEEN_EVERY, WORKER_FRESH } from "./due.ts";
@@ -275,7 +276,7 @@ function recordEvent(
   }).id;
 }
 
-function ingest(draft: Draft, source: string, given: unknown, sent = false) {
+function ingest(draft: Draft, source: string, given: unknown, sent = false, producer?: number) {
   const event = parseEvent(given);
   const existing = rows(draft.view, "events", { source, key: event.id })[0];
   if (existing) {
@@ -288,12 +289,18 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false) {
   // A paused rule doesn't take the event, and nothing is kept back for it: the event is recorded as skipped for it.
   const isPaused = (rule: Rule) => !!pauseOf(draft.view, rule, draft.now);
   const paused = matched.filter(isPaused).map((rule) => rule.name);
-  const taking = matched.filter((rule) => !isPaused(rule));
+  const guarded = reserved(draft.view, source, event.type);
+  const blocked = matched.filter((rule) => guarded && (!rule.restore || !producer) && !isPaused(rule));
+  for (const rule of blocked)
+    notify(draft, "blocked:" + rule.name, rule.name, "没有可核对的原轮回执或保护规则，未执行本机维修。", {
+      rule: rule.name,
+    });
+  const taking = matched.filter((rule) => !isPaused(rule) && !blocked.includes(rule));
   const id = recordEvent(
     draft,
     source,
     event,
-    matched.map((rule) => rule.name),
+    matched.filter((rule) => !blocked.includes(rule)).map((rule) => rule.name),
     paused,
     sent,
   );
@@ -301,7 +308,10 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
   }
-  for (const rule of taking) enqueue(draft, rule, id, rule.parallel ? event.subject : "");
+  for (const rule of taking) {
+    const repair = enqueue(draft, rule, id, rule.parallel ? event.subject : "");
+    if (rule.restore) put(draft, "events", id, { producer, repair });
+  }
   return { event: id, duplicate: false, routed: taking.map((rule) => rule.name), paused };
 }
 
@@ -368,7 +378,7 @@ function sweep(draft: Draft) {
   }
 }
 
-function claimNext(draft: Draft, worker: string, claim: string) {
+function claimNext(draft: Draft, worker: string, claim: string, restore = false) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
   const claimed = runs.filter((run) => run.state === "claimed");
@@ -378,6 +388,7 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
+    if (rule.restore && !restore) return false;
     const agentLimit = draft.rules.agents[rule.to].maxActive;
     return (
       Date.parse(run.not_before) <= draft.now &&
@@ -396,11 +407,27 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     settleSession(draft, draft.view.get("runs", run.id)!);
     takeOnStopped(draft, draft.view.get("runs", run.id)!);
   }
+  const current = draft.view.get("runs", run.id)!;
+  const guarded = ruleOf(configuration(draft.view, current.rules_version), run.rule)?.restore;
+  if (
+    !guarded &&
+    (draft.view.get("config", "rules")?.protectedNames?.includes(run.rule) || hasReservedEvent(draft.view, run.id))
+  ) {
+    if (!held) stopRun(draft, current, "blocked", "未执行维修", "受保护的事件不能交给普通接单程序。");
+    return null;
+  }
+  if (guarded && !restore) return null;
+  const binding = guarded && verified(draft.view, current);
+  if (guarded && (!binding || current.authorized)) {
+    if (!held) stopRun(draft, current, "blocked", "未执行维修", "原轮、版本或故障详情无法核对，未执行本机维修。");
+    return null;
+  }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
   const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
-  return jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
+  const job = jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
+  return binding ? { ...job, binding } : job;
 }
 
 function clearFiredTimers(draft: Draft, run: Row) {
@@ -468,6 +495,11 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   const failure = { attempts, error, ...unclaimed };
+  if (ruleOf(configuration(draft.view, run.rules_version), run.rule)?.restore || hasReservedEvent(draft.view, id)) {
+    put(draft, "runs", id, failure);
+    stopRun(draft, run, "blocked", "未自动重做维修", "维修未完成，请核实本机状态。");
+    return rejected;
+  }
   if (!ruleNamed(draft, run.rule)) {
     put(draft, "runs", id, failure);
     stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
@@ -554,13 +586,24 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const emitted: number[] = [];
   for (const event of result.events ?? []) {
     if (rule?.emits && typeMatches(rule.emits.types, event.type)) {
-      const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 });
+      const producer =
+        run.state === "claimed" && result.outcome === "done" && result.events?.length === 1 && !run.cancel_at
+          ? id
+          : undefined;
+      const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 }, false, producer);
       // A number already taken is an earlier event's, perhaps another source's: what it says isn't what this receipt sent.
       if (!sent.duplicate) emitted.push(sent.event);
     } else rejected.push({ what: "events", reason: `规则「${run.rule}」没有写可以发 ${event.type}` });
   }
   // The source whose event this run took reads them back (`eventOutcome`); nothing else links them to the run.
   if (emitted.length) put(draft, "runs", id, { emitted: JSON.stringify(emitted) });
+  for (const eventId of emitted) {
+    const repair = draft.view.get("events", eventId)?.repair;
+    if (!repair) continue;
+    const pending = draft.view.get("runs", repair)!;
+    if (!verified(draft.view, pending))
+      stopRun(draft, pending, "blocked", "未执行维修", "原轮、版本或故障详情无法核对，未执行本机维修。");
+  }
   clearFiredTimers(draft, run);
   return rejected;
 }
@@ -812,9 +855,22 @@ const CONTROL = {
 /** Every input there is, each with its arguments named. What one returns is what the caller is told. */
 const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   rules(draft, rules) {
-    put(draft, "config", "rules", { value: rules, version: draft.seq });
+    const routes = new Set<string>(draft.view.get("config", "rules")?.protectedRoutes);
+    const names = new Set<string>(draft.view.get("config", "rules")?.protectedNames);
+    for (const r of (rules as Rules).rules)
+      if (r.restore && eventRule(r)) {
+        names.add(r.name);
+        routes.add(JSON.stringify([r.when.source, r.when.types[0]]));
+      }
+    put(draft, "config", "rules", {
+      value: rules,
+      version: draft.seq,
+      ...(routes.size && { protectedRoutes: [...routes], protectedNames: [...names] }),
+    });
     for (const run of rows(draft.view, "runs", { state: "queued" })) {
-      if (ruleOf(rules, run.rule)) assignQueued(draft, run);
+      if (ruleNamed(draft, run.rule)?.restore || ruleOf(rules, run.rule)?.restore)
+        stopRun(draft, run, "blocked", "保护规则发生变化", "规则已变更，排队中的维修已停止。");
+      else if (ruleOf(rules, run.rule)) assignQueued(draft, run);
       else stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     }
     closeOpen(draft, (key) => key.startsWith("rules:"), "改好了");
@@ -873,6 +929,12 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       }
     }
     const run = heldRun(draft, id, token, ["claimed"]);
+    if (ruleOf(configuration(draft.view, run.rules_version), run.rule)?.restore) {
+      const binding = verified(draft.view, run);
+      if (!binding || run.authorized || given?.restore !== true) throw new Conflict("无法确认本轮维修权限");
+      put(draft, "runs", id, { authorized: true, seen_at: draft.at });
+      return { binding };
+    }
     put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
   },
   finish,

@@ -21,6 +21,7 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import { HubError, type Hub } from "../protocol/client.ts";
+import { restoreLocal } from "./restore.ts";
 import { HOME } from "../host/home.ts";
 import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
@@ -334,6 +335,10 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
+    if (job.rule.restore || job.binding || job.agent.use === "local-restore") {
+      const result = await restoreLocal(job, name, () => hub.started(job.run, job.token, { restore: true }));
+      return endWith(entry, result);
+    }
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
       const adapter = await adapterFor(job.agent.use);
@@ -438,6 +443,12 @@ export function createWorker({
   /** Looks at a run in hand: still going, to be stopped, or ended. */
   async function check(entry: Entry) {
     if (entry.result) return;
+    if (entry.job.rule.restore || entry.job.binding || entry.job.agent.use === "local-restore") {
+      return endWith(entry, {
+        outcome: "nothing",
+        notice: [{ title: "本机维修中断", text: "请核对文件权限，未自动重做。" }],
+      });
+    }
     let adapter: Adapter;
     try {
       adapter = await adapterFor(entry.job.agent.use);
@@ -589,6 +600,7 @@ export function createWorker({
     try {
       const answer = await hub.work({
         claim,
+        restore: true,
         wait: held.length ? 1 : wait,
         running: held.map((entry) => entry.run),
         capacity: held.length < capacity,

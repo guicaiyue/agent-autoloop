@@ -296,6 +296,7 @@
     "started": {
       "type": "object",
       "properties": {
+        "restore": { "const": true },
         "session": {
           "type": "string",
           "maxLength": 500
@@ -418,6 +419,29 @@
     "job": {
       "type": "object",
       "properties": {
+        "binding": {
+          "type": "object",
+          "properties": {
+            "source": { "type": "string" },
+            "type": { "type": "string" },
+            "origin": {
+              "type": "object",
+              "properties": {
+                "run": { "type": "integer", "minimum": 1 },
+                "tag": { "type": "string" },
+                "worker": { "type": "string" },
+                "action": { "type": "string" },
+                "cwd": { "type": "string" },
+                "target": { "type": "string" },
+                "failure": { "const": "missing-execute" }
+              },
+              "required": ["run", "tag", "worker", "action", "cwd", "target", "failure"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["source", "type", "origin"],
+          "additionalProperties": false
+        },
         "run": {
           "type": "integer",
           "minimum": 1
@@ -431,6 +455,18 @@
         "rule": {
           "type": "object",
           "properties": {
+            "restore": {
+              "type": "object",
+              "properties": {
+                "rule": { "type": "string" },
+                "agent": { "type": "string" },
+                "action": { "type": "string" },
+                "target": { "type": "string" },
+                "mode": { "const": "0755" }
+              },
+              "required": ["rule", "agent", "action", "target", "mode"],
+              "additionalProperties": false
+            },
             "name": {
               "type": "string"
             },

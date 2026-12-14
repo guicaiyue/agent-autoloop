@@ -1,9 +1,10 @@
 import type { Rule } from "../kernel/rules.ts";
 export type Job = {
+  binding?: import("./restore.ts").Binding;
   run: number;
   token: string;
   attempt: number;
-  rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits">;
+  rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits" | "restore">;
   agent: {
     id: string;
     name: string;

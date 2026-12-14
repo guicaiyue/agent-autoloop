@@ -31,11 +31,29 @@ export function hubClient(url: string, key: string) {
   }
   return {
     // The worker's door.
-    work({ claim, wait, running, capacity }: { claim: string; wait: number; running: number[]; capacity: boolean }) {
-      const query = { claim, wait: String(wait), running: running.join(","), capacity: capacity ? "1" : "0" };
+    work({
+      claim,
+      wait,
+      running,
+      capacity,
+      restore,
+    }: {
+      restore?: boolean;
+      claim: string;
+      wait: number;
+      running: number[];
+      capacity: boolean;
+    }) {
+      const query = {
+        ...(restore && { restore: "1" }),
+        claim,
+        wait: String(wait),
+        running: running.join(","),
+        capacity: capacity ? "1" : "0",
+      };
       return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });
     },
-    started: (run: number, token: string, body: { session?: string; link?: string }) =>
+    started: (run: number, token: string, body: { restore?: boolean; session?: string; link?: string }) =>
       call("POST", `/v1/runs/${run}/started`, { token, body }),
     result: (run: number, token: string, body: unknown) => call("POST", `/v1/runs/${run}/result`, { token, body }),
     // The channel's door.
