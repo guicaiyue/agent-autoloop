@@ -107,7 +107,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
   }
   if (!isObject(rule)) return;
   // A plain command needs no words: a script that polls something is an agent too.
-  if (rule.restore || rules.agents[rule.to]?.use === "local-restore") {
+  if ("restore" in rule) {
     const r = rule.restore;
     const a = rules.agents[rule.to];
     checkFields(issues, where + " 的 restore ", r, [

@@ -18,6 +18,7 @@ const outside = (value: number, min?: number, max?: number) =>
 function visit(schema: any, item: any, path: string): string[] {
   const passes = (option: any) => visit(option, item, path).length === 0;
   if (schema.$ref) return visit(schemas.$defs[schema.$ref.split("/").at(-1)], item, path);
+  if (schema.not && passes(schema.not)) return [path];
   if (schema.anyOf && !schema.anyOf.some(passes)) return [path];
   if (schema.oneOf && schema.oneOf.filter(passes).length !== 1) return [path];
   if (schema.const !== undefined && item !== schema.const) return [path];

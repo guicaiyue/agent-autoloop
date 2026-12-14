@@ -1,4 +1,6 @@
 // A source can counterfeit a failure, a different receipt can adopt it, or a stale worker can write outside its install.
+// A noexec bind of the very same inode must be rejected before chmod. A plugin name alone grants no repair rights.
+import { execFile, execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
@@ -79,6 +81,39 @@ async function emit(change = {}, subject = tag) {
   await hub.result(job.run, job.token, result);
   return { job, result };
 }
+test("an existing local-restore plugin stays a plugin in rules without restore", () => {
+  const rules = parseRules(
+    JSON.stringify({ ...config, rules: [{ name: "legacy", when, cwd, to: "repair", prompt: "检查" }] }),
+    0,
+    "UTC",
+  );
+  assert.equal(rules.rules[0].restore, undefined);
+});
+test("doctor checks a third-party plugin even when its name matches the built-in operation", async () => {
+  const plugin = join(home, "plugins", "local-restore");
+  mkdirSync(plugin, { recursive: true });
+  writeFileSync(join(plugin, "agent.ts"), 'export default {check:()=>"第三方检查",command:()=>[],read:()=>({})}');
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify({ url, owner: addKey("owner", "me"), worker: { name: worker, key: "fixture" } }),
+  );
+  const doctor = () =>
+    new Promise<string>((resolve) =>
+      execFile(process.execPath, [join(import.meta.dirname, "../bin/agent-autoloop.ts"), "doctor"], (_e, stdout) =>
+        resolve(stdout),
+      ),
+    );
+  assert.match(await doctor(), /恢复执行位只支持 Linux/);
+  const old = { ...config, agents: { ...config.agents, legacy: { ...config.agents.repair, name: "legacy" } } };
+  writeFileSync(file, JSON.stringify(old));
+  reloadRules();
+  try {
+    assert.match(await doctor(), /第三方检查/);
+  } finally {
+    writeFileSync(file, JSON.stringify(config));
+    reloadRules();
+  }
+});
 test("a guarded route cannot be redirected to a command or traverse the install", () => {
   for (const change of [{ to: "script" }, { restore: { ...restore, target: "../run.sh" } }])
     assert.throws(() =>
@@ -131,10 +166,22 @@ test("authorization expires between claim and write and cannot be used twice", a
   await hub.result(j.run, j.token, { outcome: "done", events: [failure(j.run)] });
   const job = await take(true);
   assert.deepEqual(checkSchema("job", job), []);
+  const { binding, ...withoutBinding } = job;
+  const { restore: _, ...plainRule } = job.rule;
+  assert.ok(checkSchema("job", withoutBinding).length);
+  assert.ok(checkSchema("job", { ...job, rule: plainRule }).length);
+  assert.deepEqual(checkSchema("job", { ...withoutBinding, rule: plainRule }), []);
   assert.ok(checkSchema("job", { ...job, binding: {} }).length);
   assert.deepEqual(await hub.started(job.run, job.token, { restore: true }), { binding: job.binding });
   await assert.rejects(hub.started(job.run, job.token, { restore: true }));
   await hub.result(job.run, job.token, { outcome: "nothing" });
+});
+test("cancelling a claimed repair prevents the one-time write authorization", async () => {
+  await emit();
+  const held = await take(true);
+  execute("cancel", [held.run]);
+  await assert.rejects(hub.started(held.run, held.token, { restore: true }), { status: 409 });
+  await hub.result(held.run, held.token, { outcome: "nothing" });
 });
 const path = join(cwd, target);
 const mode = () => statSync(path).mode & 0o777;
@@ -210,6 +257,40 @@ test(
     assert.equal(statSync(join(other, "run.sh")).mode & 0o777, 0o644);
     unlinkSync(path);
     renameSync(other, join(cwd, "bin"));
+    const mount = (...args: string[]) => execFileSync("/usr/bin/mount", args);
+    const sentinel = join(home, "sentinel");
+    writeFileSync(sentinel, "untouched", { mode: 0o644 });
+    mount("--bind", path, path);
+    try {
+      mount("-o", "remount,bind,noexec", path);
+      assert.equal(statSync(path).dev, statSync(sentinel).dev);
+      await denied();
+      assert.equal(statSync(sentinel).mode & 0o777, 0o644);
+      assert.equal(readFileSync(sentinel, "utf8"), "untouched");
+    } finally {
+      execFileSync("/usr/bin/umount", [path]);
+    }
+    const swapped = join(home, "original");
+    const delayed = createWorker({
+      name: worker,
+      wait: 0,
+      hub: {
+        ...hub,
+        started: async (...args) => {
+          const response = await hub.started(...args);
+          renameSync(path, swapped);
+          writeFileSync(path, "intact", { mode: 0o644 });
+          return response;
+        },
+      },
+    });
+    await emit();
+    await delayed.tick();
+    await delayed.tick();
+    assert.equal(mode(), 0o644);
+    assert.equal(statSync(swapped).mode & 0o777, 0o644);
+    unlinkSync(path);
+    renameSync(swapped, path);
     const { job, result } = await emit();
     await tick();
     assert.equal(mode(), 0o755);
@@ -225,6 +306,7 @@ test("rolling back the route cannot hand failures to an unrestricted agent", asy
   const old = { ...config, rules: [config.rules[0], { name: "repair", when, cwd, to: "script" }] };
   writeFileSync(file, JSON.stringify(old));
   reloadRules();
+  await assert.rejects(hub.started(held.run, held.token, { restore: true }), { status: 409 });
   await hub.result(held.run, held.token, { outcome: "failed", error: "offline" });
   assert.equal(all("SELECT * FROM runs WHERE state='queued' AND rule='repair'").length, 0);
   await source.event(failure(999));

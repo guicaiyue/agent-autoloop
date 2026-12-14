@@ -418,6 +418,16 @@
     },
     "job": {
       "type": "object",
+      "oneOf": [
+        {
+          "required": ["binding"],
+          "properties": {
+            "rule": { "required": ["restore"] },
+            "agent": { "properties": { "use": { "const": "local-restore" }, "access": { "const": "edit" } } }
+          }
+        },
+        { "not": { "required": ["binding"] }, "properties": { "rule": { "not": { "required": ["restore"] } } } }
+      ],
       "properties": {
         "binding": {
           "type": "object",

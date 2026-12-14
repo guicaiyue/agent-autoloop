@@ -30,6 +30,9 @@ import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from ".
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
+// Old hubs can send ordinary jobs for a third-party plugin of the same name.
+const guarded = (job: Job) => "restore" in job.rule || "binding" in job;
+
 const RUNS = path.join(HOME, "worker", "runs");
 const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
 const TIMEOUT_MINUTES = 180;
@@ -335,7 +338,7 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
-    if (job.rule.restore || job.binding || job.agent.use === "local-restore") {
+    if (guarded(job)) {
       const result = await restoreLocal(job, name, () => hub.started(job.run, job.token, { restore: true }));
       return endWith(entry, result);
     }
@@ -443,7 +446,7 @@ export function createWorker({
   /** Looks at a run in hand: still going, to be stopped, or ended. */
   async function check(entry: Entry) {
     if (entry.result) return;
-    if (entry.job.rule.restore || entry.job.binding || entry.job.agent.use === "local-restore") {
+    if (guarded(entry.job)) {
       return endWith(entry, {
         outcome: "nothing",
         notice: [{ title: "本机维修中断", text: "请核对文件权限，未自动重做。" }],

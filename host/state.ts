@@ -205,7 +205,21 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     }),
     agents: Object.entries(rules.agents).map(([id, { name, use, worker, program }]) => {
       const totals = tally(counts.filter((row) => row.agent === id));
-      return { id, name, use, worker, ...(program && { program }), ...presence(`worker:${worker}`), totals };
+      const assigned = rules.rules.filter((rule) => rule.to === id);
+      const restoreOnly =
+        assigned.length > 0 &&
+        assigned.every((rule) => rule.restore) &&
+        !rules.elsewhere.some((task) => task.to === id);
+      return {
+        id,
+        name,
+        use,
+        worker,
+        ...(restoreOnly && { restoreOnly: true }),
+        ...(program && { program }),
+        ...presence(`worker:${worker}`),
+        totals,
+      };
     }),
     channels: Object.entries(rules.channels).map(([id, { name }]) => {
       // Coming back says the channel's program runs, not that a card got through: the last one it was given says that.

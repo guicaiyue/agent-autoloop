@@ -25,6 +25,7 @@
 // call is run together with what came before it and counts as work done; a failed turn whose agent won't go, or leaves
 // something holding its output, or closes its output and stays, holds its place until the time limit and loses the real
 // reason.
+// A third-party local-restore adapter must still run and recover, but never see malformed guarded jobs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -376,6 +377,39 @@ test("the wrapper keeps its identity until the exit file is published", async ()
   }
 });
 
+test("legacy local-restore jobs start and recover while incomplete repair jobs stay out of plugins", async () => {
+  const dir = join(home, "plugins", "local-restore");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "agent.ts"), "export default {command:t=>t.command,read:(text,code)=>code===null?{}:{text}}");
+  const legacy = () => job({ use: "local-restore" });
+  const hub = fakeHub(),
+    w = worker(hub),
+    saved = legacy();
+  const runDir = join(home, "worker", "runs", saved.run + "-1");
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(
+    join(runDir, "entry.json"),
+    JSON.stringify({
+      run: saved.run,
+      token: saved.token,
+      attempt: 1,
+      job: saved,
+      dir: runDir,
+      prompt: "",
+      turn: 0,
+      session: "x",
+      resume: null,
+      repairs: 0,
+      triedFresh: false,
+    }),
+  );
+  const fresh = legacy(),
+    broken = legacy();
+  hub.jobs.push(fresh, { ...broken, rule: { ...broken.rule, restore: null } }, { ...legacy(), binding: null });
+  await until(w, () => hub.results.length === 4);
+  for (const j of [saved, fresh]) assert.equal(resultOf(hub, j).summary, "好了");
+  assert.equal(hub.results.filter((r) => r.outcome === "nothing").length, 2);
+});
 test("a job the worker stopped before launching is launched when it comes back", async () => {
   const hub = fakeHub();
   const w = worker(hub);
