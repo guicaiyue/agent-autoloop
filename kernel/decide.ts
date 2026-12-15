@@ -584,15 +584,37 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   }
   for (const later of result.later ?? []) scheduleReview(draft, run, later);
   const emitted: number[] = [];
-  for (const event of result.events ?? []) {
+  for (const [index, event] of (result.events ?? []).entries()) {
     if (rule?.emits && typeMatches(rule.emits.types, event.type)) {
       const producer =
         run.state === "claimed" && result.outcome === "done" && result.events?.length === 1 && !run.cancel_at
           ? id
           : undefined;
-      const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 }, false, producer);
-      // A number already taken is an earlier event's, perhaps another source's: what it says isn't what this receipt sent.
+      const { source } = rule.emits;
+      // A protected route requires the exact id the agent supplied as evidence.
+      const key = reserved(draft.view, source, event.type)
+        ? event.id
+        : event.id.replace(/\$(?:AGENT_AUTOLOOP_RUN(?![A-Za-z0-9_])|\{AGENT_AUTOLOOP_RUN\})/g, String(id));
+      const sent = ingest(draft, source, { ...event, id: key, hops: hopsOf(draft, run) + 1 }, false, producer);
+      let warning = key === event.id ? "" : "编号里的轮号没有填，已用本轮编号补上。";
       if (!sent.duplicate) emitted.push(sent.event);
+      else {
+        const prior = draft.view.get("events", sent.event)!;
+        if ((["type", "subject", "summary", "detail", "link"] as const).some((field) => prior[field] !== event[field]))
+          warning += "编号已用过，内容不同，这条事件没有再次派发。";
+      }
+      if (warning)
+        notify(
+          draft,
+          `run:${id}:event:${index}`,
+          "回执事件编号需要核对",
+          `第 ${id} 轮第 ${index + 1} 条事件：${warning}`,
+          {
+            ...threadOf(run),
+            run: id,
+            fyi: true,
+          },
+        );
     } else rejected.push({ what: "events", reason: `规则「${run.rule}」没有写可以发 ${event.type}` });
   }
   // The source whose event this run took reads them back (`eventOutcome`); nothing else links them to the run.
