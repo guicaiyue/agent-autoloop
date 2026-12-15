@@ -271,3 +271,34 @@ test("asking for a rewrite says not to redo anything", () => {
   assert.match(text, /不是合法的 JSON/);
   assert.match(text, /不要重做/);
 });
+
+test("bare receipt objects need a marker even when damaged or longer than the recorded conclusion", () => {
+  const full = JSON.stringify({
+    notice: [{ title: "完成", text: "文".repeat(510) }],
+    events: [{ id: "next", type: "step.next" }],
+  });
+  for (const text of [
+    full,
+    full.slice(0, 500),
+    '{"events":[{"id":"next",}]}',
+    ' {\n "later": [{"key":"k","cancel":true}]}',
+  ]) {
+    const { problem, result } = resultFrom(readMessage(text), {});
+    assert.match(problem!, /agent-autoloop/);
+    assert.equal(result.events, undefined);
+    assert.equal(result.notice, undefined);
+    assert.equal(result.later, undefined);
+  }
+});
+
+test("ordinary data and examples need no receipt", () => {
+  for (const text of [
+    "已完成",
+    '{"notice":"info"}',
+    '{"events":[{"name":"launch"}]}',
+    '{"events":[{"id":"n","type":"x"}],"count":1}',
+    '示例：\n{"notice":[{"title":"示例","text":"内容"}]}',
+  ]) {
+    assert.deepEqual(readMessage(text), { outcome: "done", summary: text.split("\n")[0] });
+  }
+});
