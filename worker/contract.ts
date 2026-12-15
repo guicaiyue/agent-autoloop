@@ -122,6 +122,29 @@ export function fit(text: string, limit: number) {
   return /[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
+function receiptItem(key: string, item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  if (key === "events") return "id" in item && "type" in item;
+  if (key === "later") return "key" in item;
+  if (key === "resolve") return "card" in item;
+  return "title" in item || "text" in item;
+}
+
+// Only the whole message can be a bare receipt. Prose may quote examples.
+function looksLikeBareReceipt(text: string): boolean {
+  if (!text.trimStart().startsWith("{")) return false;
+  try {
+    const entries = Object.entries(JSON.parse(text));
+    return (
+      entries.every(([key]) => RECEIPT_FIELDS.includes(key)) &&
+      entries.some(([key, items]) => Array.isArray(items) && items.some((item) => receiptItem(key, item)))
+    );
+  } catch {
+    const field = /^\s*\{\s*"([^"]+)"\s*:\s*\[\s*\{/.exec(text)?.[1];
+    return field !== undefined && RECEIPT_FIELDS.includes(field);
+  }
+}
+
 /** How the run ended is on the first line; what it wants of the hub in its last receipt. */
 export function readMessage(said: string): Message {
   const blocks = [...said.matchAll(BLOCK)];
@@ -143,6 +166,8 @@ export function readMessage(said: string): Message {
     return { ...message, problem: "回执的代码块没有结尾：结尾的 ``` 要单独占一行" };
   }
   if (block === undefined) {
+    if (looksLikeBareReceipt(said))
+      return { ...message, problem: "疑似回执的 JSON 要放进标记为 agent-autoloop 的代码块" };
     const candidate = [...said.matchAll(JSON_BLOCK)].at(-1)?.[1];
     if (candidate !== undefined) {
       try {

@@ -1123,3 +1123,32 @@ for (const [what, script, why] of [
     assert.equal(groupGoing(pid), false, "and nothing of it is left");
   });
 }
+
+test("a bare handoff followed by an oversized event summary is corrected in session and submitted once", async () => {
+  const hub = fakeHub();
+  const event = { id: "next", type: "step.next", summary: "继续" };
+  const bare = said("bare", `session=s-3\n${JSON.stringify({ events: [event] })}\n`);
+  const marked = (summary: string) =>
+    `session=s-3\n已完成\n${FENCE}agent-autoloop\n${JSON.stringify({ events: [{ ...event, summary }] })}\n${FENCE}\n`;
+  const long = said("oversized", marked("长".repeat(201)));
+  const right = said("corrected", marked(event.summary));
+  const script = `if [ -z "$1" ]; then echo work >> "${folder}/handoff"; cat "${bare}"; elif [ -f "${folder}/rewritten" ]; then cat "${right}"; else touch "${folder}/rewritten"; cat "${long}"; fi`;
+  hub.jobs.push(job({ use: "scripted", command: [script] }));
+  await until(worker(hub), () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "handoff"), "utf8"), "work\n");
+  assert.equal(hub.results[0].usage.input, 3);
+  assert.deepEqual(
+    hub.results[0].events.map(({ id, type, summary }: typeof event) => ({ id, type, summary })),
+    [event],
+  );
+});
+
+test("persistently truncated bare receipts alert the owner without handing off", async () => {
+  const hub = fakeHub();
+  const wrong = said("truncated", 'session=s-4\n{"notice":[{');
+  hub.jobs.push(job({ use: "scripted", command: [`cat "${wrong}"`] }));
+  await until(worker(hub), () => hub.results.length === 1);
+  assert.equal(hub.results[0].usage.input, 3);
+  assert.match(hub.results[0].notice[0].title, /回执读不懂/);
+  assert.equal(hub.results[0].events, undefined);
+});
