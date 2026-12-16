@@ -2,18 +2,17 @@
 // job. An agent runs detached, in its own process group, writing to files, so the worker can stop and come back and
 // find it still going, or finished. A job is saved before anything slow happens; a result is saved before it's handed
 // in and stays until the hub has taken it.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
-  readdirSync,
+  promises as fs,
   readFileSync,
   readSync,
   renameSync,
-  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -25,9 +24,9 @@ import { restoreLocal } from "./restore.ts";
 import { HOME } from "../host/home.ts";
 import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
-import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
+import { addUsage, dateTime, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
-import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
 // Old hubs can send ordinary jobs for a third-party plugin of the same name.
@@ -42,10 +41,12 @@ const GRACE = 30_000;
 const STOP_GRACE = 10_000;
 const REPAIRS = 2;
 const KEEP_DAYS = 14;
+const RESTORE_BATCH = 32;
 /** A worker can run for months, so clearing can't wait for it to start again. */
 const TIDY_EVERY = 60 * 60_000;
 const WAIT = 50;
 const PAUSE = 30_000;
+const WINDOWS_VERIFY_EVERY = 30_000;
 const UNREACHABLE = 10 * 60_000;
 const TELL_TRIES = 5;
 /** Enough of a long output to find what's at either end of it, while it runs. */
@@ -84,13 +85,11 @@ export type WorkerOptions = {
   unreachable?: string[];
   wait?: number;
   now?: () => number;
+  inspectProcess?: typeof processCommand;
 };
 
-function save(entry: Entry) {
-  const file = path.join(entry.dir, "entry.json");
-  writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
-  renameSync(`${file}.tmp`, file);
-}
+const entryFile = (dir: string) => path.join(dir, "entry.json");
+const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
 /** How far a launch took its session's total. One that didn't go on in that session started it from nothing. */
 function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
@@ -127,24 +126,23 @@ const files = (entry: Entry) => ({
 const quoted = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
 const marker = (entry: Entry) => `agent-autoloop-run:${entry.run}:${entry.attempt}:${entry.turn}`;
 
-/** Whether the run's process is still going: false when it is gone, null when we could not look. */
-async function alive(entry: Entry): Promise<boolean | null> {
-  if (!entry.pid) return false;
+/** Whether a PID exists, without starting another process. */
+function pidAliveFast(pid: number): boolean | null {
   try {
-    const command = await processCommand(entry.pid);
-    return command.includes(marker(entry));
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    // A process that is gone makes ps exit with status 1; anything else (EPERM, EACCES, a spawn
-    // failure) means we could not look, which is not the same as it being gone.
-    const status = (error as { code?: unknown }).code;
-    if (process.platform !== "win32" && status === 1) return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
     return null;
   }
 }
 
-function signal(entry: Entry, name: NodeJS.Signals) {
+function signal(entry: Entry, name: NodeJS.Signals, child?: ChildProcess) {
   try {
-    if (entry.pid) process.kill(process.platform === "win32" ? entry.pid : -entry.pid, name);
+    if (child) child.kill(name);
+    else if (entry.pid) process.kill(process.platform === "win32" ? entry.pid : -entry.pid, name);
   } catch {}
 }
 
@@ -152,7 +150,6 @@ function signal(entry: Entry, name: NodeJS.Signals) {
 async function groupAlive(entry: Entry): Promise<boolean | null> {
   // The wrapper can die before a child; zombies have already stopped and only their parent can reap them.
   if (!entry.pid) return false;
-  if (process.platform === "win32") return alive(entry);
   try {
     return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
       .trim()
@@ -197,6 +194,7 @@ export function createWorker({
   unreachable,
   wait = WAIT,
   now = Date.now,
+  inspectProcess = processCommand,
 }: WorkerOptions) {
   let claim = randomUUID();
   let unreachableSince: number | null = null;
@@ -204,6 +202,57 @@ export function createWorker({
   let tries = 0;
   let blind = false;
   let tidied = -Infinity;
+  let restored = false;
+  let recovery: Promise<void> | undefined;
+  let cleaning: Promise<void> | undefined;
+  const active = new Map<string, Entry>();
+  const supervisors = new Map<string, ChildProcess>();
+  const verified = new Map<string, { pid: number; marker: string; at: number }>();
+  const supervisor = (entry: Entry) => {
+    const child = supervisors.get(entry.dir);
+    return child?.pid === entry.pid ? child : undefined;
+  };
+
+  /** Whether the run's process is still going: false when it is gone, null when we could not look. */
+  async function alive(entry: Entry, beforeSignal = false): Promise<boolean | null> {
+    if (!entry.pid) return false;
+    const mark = marker(entry);
+    const windows = process.platform === "win32";
+    if (windows) {
+      // A supervisor started here already has a process handle and an exit watcher.
+      const child = supervisor(entry);
+      if (child) return child.exitCode === null && child.signalCode === null;
+      const exists = pidAliveFast(entry.pid);
+      const previous = verified.get(entry.dir);
+      const moment = now();
+      if (
+        !beforeSignal &&
+        exists === true &&
+        previous?.pid === entry.pid &&
+        previous.marker === mark &&
+        moment >= previous.at &&
+        moment - previous.at < WINDOWS_VERIFY_EVERY
+      ) {
+        return true;
+      }
+      verified.delete(entry.dir);
+      if (exists === false) return false;
+    }
+    try {
+      const command = await inspectProcess(entry.pid);
+      if (!windows) return command.includes(mark);
+      // The Windows supervisor gets the marker as its last argument. Match the whole argument.
+      const line = command.trimEnd();
+      if (!line.endsWith(` ${mark}`) && !line.endsWith(` "${mark}"`)) return false;
+      verified.set(entry.dir, { pid: entry.pid, marker: mark, at: now() });
+      return true;
+    } catch (error) {
+      // A process that is gone makes ps exit with status 1; other failures mean we could not look.
+      if (!windows && (error as { code?: unknown }).code === 1) return false;
+      return null;
+    }
+  }
+  const unreadable = new Set<string>();
   const said = new Set<string>();
   /** Trouble that lasts comes round every second, and once in the log will do. */
   const sayOnce = (line: string) => {
@@ -212,17 +261,62 @@ export function createWorker({
   };
   mkdirSync(RUNS, { recursive: true, mode: 0o700 });
 
-  const entries = () =>
-    readdirSync(RUNS).flatMap((id) => {
-      try {
-        return [JSON.parse(readFileSync(path.join(RUNS, id, "entry.json"), "utf8")) as Entry];
-      } catch {
-        return [];
+  // Whoever holds the worker may ask before its first round, and sees the runs in hand then too.
+  const entries = async () => {
+    if (!restored) await ensureRestored();
+    return Array.from(active.values(), (entry) => ({ ...entry }));
+  };
+  const folders = async () =>
+    (await fs.readdir(RUNS, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(RUNS, entry.name));
+
+  function save(entry: Entry) {
+    const file = entryFile(entry.dir);
+    writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+    // Keep the last persisted state even if a later update cannot be written.
+    active.set(entry.dir, { ...entry });
+  }
+
+  async function recoverEntry(dir: string) {
+    try {
+      const entry = JSON.parse(await fs.readFile(entryFile(dir), "utf8")) as Entry;
+      if (!entry || !Number.isSafeInteger(entry.run)) throw new Error("invalid run entry");
+      active.set(dir, { ...entry, dir });
+      unreadable.delete(dir);
+    } catch (error) {
+      if (missing(error)) unreadable.delete(dir);
+      else {
+        unreadable.add(dir);
+        sayOnce(`couldn't recover ${dir}: ${error}`);
       }
-    });
+    }
+  }
+
+  /** Reads the folders once, when the worker starts or after the folder went wrong, not every round. */
+  async function restore() {
+    const dirs = await folders();
+    active.clear();
+    verified.clear();
+    unreadable.clear();
+    // Bound disk concurrency so recovery leaves the hub free to serve requests.
+    for (let offset = 0; offset < dirs.length; offset += RESTORE_BATCH) {
+      await Promise.all(dirs.slice(offset, offset + RESTORE_BATCH).map(recoverEntry));
+    }
+    restored = true;
+  }
+
+  function ensureRestored() {
+    return (recovery ??= restore().finally(() => {
+      recovery = undefined;
+    }));
+  }
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
+    supervisors.delete(entry.dir);
+    verified.delete(entry.dir);
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -276,6 +370,7 @@ export function createWorker({
         child.on("error", (error) => log(`run ${entry.run}: ${error}`));
         child.unref();
         entry.pid = child.pid;
+        if (child.pid !== undefined) supervisors.set(entry.dir, child);
       } finally {
         closeSync(output);
         closeSync(errors);
@@ -349,7 +444,7 @@ export function createWorker({
       save(entry);
       launch(entry, adapter, entry.prompt);
     } catch (error) {
-      endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+      endWith(entry, { outcome: "failed", error: fit(String((error as Error).message ?? error), 500) });
     }
   }
 
@@ -391,9 +486,9 @@ export function createWorker({
   }
 
   /** A turn has ended. What it said is a result, or a reason to ask it again without redoing anything. */
-  function conclude(entry: Entry, adapter: Adapter, code: number | null) {
-    // One ended because its turn was over but it wouldn't exit said what it had to say first.
-    const seen = read(entry, adapter, entry.finishedAt ? 0 : code);
+  function conclude(entry: Entry, adapter: Adapter, code: number | null, unseen = false) {
+    // Ignore the exit code only when we stopped a finished turn. It can still fail on its own during the grace period.
+    const seen = read(entry, adapter, entry.why === "finished" ? 0 : code);
     entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
     const session = seen.session ?? (entry.turn > 0 ? madeUp(entry, adapter, seen) : undefined);
     if (seen.session) entry.session = seen.session;
@@ -402,7 +497,10 @@ export function createWorker({
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
-      const error = `超过 ${minutes} 分钟还没结束，已停止`;
+      // Past the grace period with a group that could be neither looked at nor signalled, nothing watched this run stop:
+      // 已停止 there is a claim about a fact nobody observed, and it is the line the owner reads on the third failure.
+      const stopped = unseen ? "停止信号发出后没能确认进程组已结束，进程可能还在" : "已停止";
+      const error = `超过 ${minutes} 分钟还没结束，${stopped}`;
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       return endWith(entry, { outcome: "failed", error, ...known, ...usage });
     }
@@ -411,7 +509,8 @@ export function createWorker({
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
-      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
+      // Out of quota, a new one would fail the same way.
+      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started && !seen.limitedUntil) {
         log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
         entry.triedFresh = true;
         entry.resume = null;
@@ -420,14 +519,20 @@ export function createWorker({
           launch(entry, adapter, entry.prompt);
           return;
         } catch (failure) {
-          return endWith(entry, { outcome: "failed", error: String(failure).slice(0, 500) });
+          return endWith(entry, { outcome: "failed", error: fit(String(failure), 500) });
         }
       }
-      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
+      // The hub refuses a whole result with a time it can't read, and the run would wait for a result that never comes.
+      const limited = dateTime(seen.limitedUntil) && { limitedUntil: seen.limitedUntil };
+      return endWith(entry, { outcome: "failed", error: fit(error, 500), ...limited, ...known, ...usage });
     }
-    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
-    if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
-    if (!problem) return endWith(entry, result);
+    const message = readMessage(seen.text);
+    const { result, problem } = resultFrom(message, { session, usage: entry.usage });
+    if (!problem) {
+      if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
+      if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
+      return endWith(entry, result);
+    }
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
@@ -456,7 +561,7 @@ export function createWorker({
     try {
       adapter = await adapterFor(entry.job.agent.use);
     } catch (error) {
-      return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
+      return endWith(entry, { outcome: "failed", error: fit(String((error as Error).message), 500) });
     }
     if (entry.turn === 0) {
       // The worker stopped while starting it, before anything was launched.
@@ -467,24 +572,25 @@ export function createWorker({
         });
         return launch(entry, adapter, entry.prompt);
       } catch (error) {
-        return endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+        return endWith(entry, { outcome: "failed", error: fit(String((error as Error).message ?? error), 500) });
       }
     }
     const { exit } = files(entry);
     const exitCode = () => (existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
+    const child = supervisor(entry);
     if (entry.stopping !== undefined) {
-      const going = await groupAlive(entry);
       const overdue = now() - entry.stopping > STOP_GRACE;
+      const going = process.platform === "win32" ? await alive(entry, overdue) : await groupAlive(entry);
       if (going === true) {
-        if (overdue) signal(entry, "SIGKILL");
+        if (overdue) signal(entry, "SIGKILL", child);
         return;
       }
       if (going === null) {
         // The forced kill is the last thing that can be done to it, and whether it worked can't be seen.
         if (!overdue) return;
-        signal(entry, "SIGKILL");
+        if (process.platform !== "win32" || child) signal(entry, "SIGKILL", child);
         // A turn that was over, or a timeout, ends on what it said: `failed` there is tried again, redoing work done.
-        if (entry.why !== "cancel") return conclude(entry, adapter, exitCode());
+        if (entry.why !== "cancel") return conclude(entry, adapter, exitCode(), true);
         // Reporting `cancelled` would release the item while a process may still be in it, which the protocol forbids
         // (docs/protocol.md: 确认组内没有活进程后才交 cancelled). A cancelled run's `failed` isn't tried again.
         return endWith(entry, {
@@ -526,17 +632,18 @@ export function createWorker({
         entry.finishedAt = moment;
         save(entry);
       } else if (moment - entry.finishedAt > GRACE) {
-        stop(entry, "finished");
+        await stop(entry, "finished");
       }
     }
   }
 
-  function stop(entry: Entry, why: NonNullable<Entry["why"]>) {
+  async function stop(entry: Entry, why: NonNullable<Entry["why"]>) {
     if (entry.stopping !== undefined || entry.result) return;
     entry.stopping = now();
     entry.why = why;
     save(entry);
-    signal(entry, "SIGTERM");
+    const child = supervisor(entry);
+    if (child || process.platform !== "win32" || (await alive(entry, true)) === true) signal(entry, "SIGTERM", child);
     log(`run ${entry.run}: stopping (${why})`);
   }
 
@@ -545,15 +652,27 @@ export function createWorker({
     if (!entry.result) return;
     try {
       const answer = await hub.result(entry.run, entry.token, entry.result);
-      for (const item of answer?.rejected ?? []) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
+      // The hub always says what it didn't apply; a 200 without that came from something in front of it, so send again.
+      // Sending again is safe: the hub gives the same execution's same result the same answer.
+      if (!Array.isArray(answer?.rejected)) {
+        return log(`run ${entry.run}: couldn't hand in the result: the hub's answer didn't confirm it`);
+      }
+      for (const item of answer.rejected) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
       log(`run ${entry.run}: ${entry.result.outcome}`);
     } catch (error) {
-      if (!(error instanceof HubError) || error.status >= 500) {
+      if (!(error instanceof HubError) || error.status < 400 || error.status >= 500) {
         return log(`run ${entry.run}: couldn't hand in the result: ${error}`);
       }
       log(`run ${entry.run}: the hub refused its result (${error.status}: ${error.message}); dropped`);
     }
-    unlinkSync(path.join(entry.dir, "entry.json"));
+    try {
+      unlinkSync(entryFile(entry.dir));
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+    active.delete(entry.dir);
+    supervisors.delete(entry.dir);
+    verified.delete(entry.dir);
   }
 
   /** Nothing else can tell the owner when the hub is what's gone. */
@@ -571,7 +690,7 @@ export function createWorker({
     const text = `${name} 连不上中台已经 ${minutes} 分钟了，派给它的活暂时没人接；它还在一直重试。`;
     const [program, args] = commandLine(unreachable.map((part) => part.replaceAll("{text}", text)));
     try {
-      execFileSync(program, args, { timeout: 60_000, stdio: "ignore" });
+      execFileSync(program, args, { timeout: 60_000, stdio: "ignore", windowsHide: true });
       told = true;
     } catch (error) {
       log(`couldn't tell anyone the hub is gone: ${error}`);
@@ -580,7 +699,7 @@ export function createWorker({
 
   /** Trouble with one run, a folder it can't write to say, is for the next round and holds up no other. */
   async function eachEntry(step: (entry: Entry) => Promise<unknown>) {
-    for (const entry of entries()) {
+    for (const entry of await entries()) {
       try {
         await step(entry);
       } catch (error) {
@@ -591,14 +710,20 @@ export function createWorker({
 
   /** One round: look at what's in hand, hand in what's ended, come for more. Whether the hub could be reached. */
   async function tick() {
-    // Here and not in run: whatever drives the worker comes through here.
-    if (now() - tidied >= TIDY_EVERY) {
-      tidied = now();
-      tidy(tidied);
-    }
+    if (restored) {
+      try {
+        if (!statSync(RUNS).isDirectory()) throw new Error(`Not a directory: ${RUNS}`);
+      } catch (error) {
+        restored = false;
+        throw error;
+      }
+      for (const dir of [...unreadable]) await recoverEntry(dir);
+    } else await ensureRestored();
+    const moment = now();
+    if (moment - tidied >= TIDY_EVERY) void tidy(moment);
     await eachEntry(check);
     await eachEntry(settle);
-    const held = entries();
+    const held = await entries();
     let reachable = true;
     try {
       const answer = await hub.work({
@@ -610,7 +735,7 @@ export function createWorker({
       });
       for (const id of answer?.cancel ?? []) {
         const entry = held.find((entry) => entry.run === id);
-        if (entry) stop(entry, "cancel");
+        if (entry) await stop(entry, "cancel");
       }
       if (answer?.job) {
         claim = randomUUID();
@@ -626,15 +751,30 @@ export function createWorker({
 
   /** Output of finished runs is kept a while for looking into, then goes. */
   function tidy(moment = now()) {
-    for (const id of readdirSync(RUNS)) {
-      const dir = path.join(RUNS, id);
-      try {
-        const expired = moment - statSync(dir).mtimeMs > KEEP_DAYS * 24 * 3600_000;
-        if (!existsSync(path.join(dir, "entry.json")) && expired) rmSync(dir, { recursive: true, force: true });
-      } catch (error) {
-        sayOnce(`couldn't clear ${dir}: ${error}`);
+    if (cleaning) return cleaning;
+    tidied = moment;
+    cleaning = (async () => {
+      for (const dir of await folders()) {
+        try {
+          if (active.has(dir) || moment - (await fs.stat(dir)).mtimeMs <= KEEP_DAYS * 24 * 3600_000) continue;
+          try {
+            await fs.access(entryFile(dir));
+            continue;
+          } catch (error) {
+            if (!missing(error)) throw error;
+          }
+          if (active.has(dir)) continue;
+          await fs.rm(dir, { recursive: true, force: true });
+        } catch (error) {
+          if (!missing(error)) sayOnce(`couldn't clear ${dir}: ${error}`);
+        }
       }
-    }
+    })()
+      .catch((error) => sayOnce(`couldn't list old runs: ${error}`))
+      .finally(() => {
+        cleaning = undefined;
+      });
+    return cleaning;
   }
 
   async function run(signalled: AbortSignal) {

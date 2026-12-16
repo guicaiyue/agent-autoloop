@@ -2,9 +2,10 @@
 // run of the real osascript swaps the notification for a line that only prints. Failure cases: what an Agent wrote in a card's
 // title runs as AppleScript, or a title starting with a dash is read as an option (osascript runs what follows -e as script);
 // an update to a card notifies again; a computer with no way to notify, a notifier that fails or a title that can't be passed
-// to a program stops the channel, or isn't reported; a slow notifier freezes the hub, which shares its process; init doesn't
-// set the channel up in both files, or changes a rules file already there; doctor says there's no channel when there is one,
-// or that one reaches you when none does, or says nothing of a channel where anyone can answer.
+// to a program stops the channel, or isn't reported; a desktop that appears after the channel started is never noticed; a
+// slow notifier freezes the hub, which shares its process; init doesn't set the channel up in both files, or changes a
+// rules file already there; doctor says there's no channel when there is one, or that one reaches you when none does, or
+// says nothing of a channel where anyone can answer; a card that only tells you something is announced as a question.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -38,6 +39,7 @@ const { loadPlugin } = await import("../host/plugins.ts");
 const { default: desktop, notifyCommand } = await import("../plugins/desktop/channel.ts");
 
 const TITLE = "Agent 问你一个问题";
+const NOTICE = "Agent 告诉你一件事";
 const WORDS = "运行 agent-autoloop status 查看";
 const body = (title: string) => `${title}\n${WORDS}`;
 const base: Card = {
@@ -81,13 +83,15 @@ function standIns(body = "") {
   };
 }
 
-async function deliver(cards: Card[]) {
+async function deliver(cards: Card[], beforeCard: (index: number) => void = () => {}) {
   const stop = new AbortController();
   const queue = [...cards];
+  let index = 0;
   const reports: unknown[][] = [];
   const logged: string[] = [];
   const hub = {
     async nextCard() {
+      beforeCard(index++);
       if (queue.length) return { card: queue.shift()! };
       stop.abort();
       return { card: null };
@@ -110,11 +114,31 @@ async function deliver(cards: Card[]) {
 
 test("it ships as a channel, and is told apart by platform", async () => {
   assert.equal(await loadPlugin("desktop", "channel"), desktop);
-  assert.deepEqual(notifyCommand("标题", "linux"), ["notify-send", ["--", TITLE, body("标题")]]);
-  const [program, args] = notifyCommand("标题", "darwin");
+  assert.deepEqual(notifyCommand("标题", "ask", "linux"), ["notify-send", ["--", TITLE, body("标题")]]);
+  const [program, args] = notifyCommand("标题", "ask", "darwin");
   assert.equal(program, "osascript");
   assert.deepEqual(args.slice(args.indexOf("--")), ["--", TITLE, body("标题")]);
   assert.ok(args.includes("on run argv"));
+});
+
+test("the heading says whether the card asks or only tells, on every platform", () => {
+  for (const [kind, heading] of [
+    ["ask", TITLE],
+    ["notice", NOTICE],
+  ] as const) {
+    assert.deepEqual(notifyCommand("标题", kind, "linux")[1], ["--", heading, body("标题")]);
+    const mac = notifyCommand("标题", kind, "darwin")[1];
+    assert.deepEqual(mac.slice(mac.indexOf("--")), ["--", heading, body("标题")]);
+    const script = Buffer.from(notifyCommand("标题", kind, "win32")[1].at(-1)!, "base64").toString("utf16le");
+    const words = /FromBase64String\('([^']+)'\)/.exec(script)![1];
+    assert.deepEqual(JSON.parse(Buffer.from(words, "base64").toString()), { title: heading, body: body("标题") });
+  }
+});
+
+test("a card that only tells you something isn't announced as a question", async () => {
+  const fake = standIns();
+  await deliver([{ ...base, kind: "notice", title: "做完了", options: ["已处理"] }]);
+  assert.deepEqual(fake.calls()[0].slice(-2), [NOTICE, body("做完了")]);
 });
 
 test("a new card notifies once with its title; an update only reports", async () => {
@@ -162,7 +186,7 @@ test(
   { skip: process.platform !== "darwin" },
   async () => {
     for (const title of hostile) {
-      const [, args] = notifyCommand(title, "darwin");
+      const [, args] = notifyCommand(title, "ask", "darwin");
       const onlyPrints = args.map((word) => (word.startsWith("display notification") ? "return item 2 of argv" : word));
       const printed = execFileSync("/usr/bin/osascript", onlyPrints, { encoding: "utf8" });
       assert.equal(printed.replace(/\n$/, ""), body(title));
@@ -183,6 +207,31 @@ test("without a graphical session it quietly skips notification and keeps consum
   ]);
   assert.deepEqual(logged, []);
 });
+
+test(
+  "a graphical session that appears later receives the next notification",
+  { skip: process.platform === "win32" },
+  async () => {
+    const fake = standIns();
+    const ready = join(dir, "desktop-ready");
+    if (process.platform === "darwin") {
+      writeFileSync(join(process.env.PATH!, "launchctl"), `#!/bin/sh\ntest -e "${ready}"\n`, { mode: 0o755 });
+    } else {
+      delete process.env.DISPLAY;
+      delete process.env.WAYLAND_DISPLAY;
+    }
+    const { reports } = await deliver([base, { ...base, id: 6 }], (index) => {
+      if (index !== 1) return;
+      if (process.platform === "darwin") writeFileSync(ready, "");
+      else process.env.DISPLAY = ":99";
+    });
+    assert.equal(fake.calls().length, 1);
+    assert.deepEqual(reports, [
+      ["delivered", 5, 1, "skipped-5"],
+      ["delivered", 6, 1, "shown-6"],
+    ]);
+  },
+);
 
 test("a notifier that fails is reported as not sent", async () => {
   standIns("exit 1");

@@ -20,7 +20,7 @@ jobs:
   merge:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -58,11 +58,11 @@ jobs:
 
       - name: 冲突：放弃合并并开 issue
         if: env.state == 'conflict'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           git merge --abort || true
+          conflicts=$(cat /tmp/conflicts.txt 2>/dev/null || echo "(读不到冲突清单)")
           {
             echo "自动同步上游时发生冲突，**没有合并任何东西**，fork 的 \`main\` 保持原样。"
             echo
@@ -70,13 +70,33 @@ jobs:
             echo
             echo "冲突文件："
             echo '```'
-            cat /tmp/conflicts.txt 2>/dev/null || echo "(读不到冲突清单)"
+            printf '%s\n' "$conflicts"
             echo '```'
             echo
             echo "处理办法：本地 \`git fetch upstream && git merge upstream/main\` 解完冲突推上来，下一个周期会自动接上。"
           } > /tmp/body.md
-          gh issue create --title "同步上游冲突（$(date -u +%F)）" --body-file /tmp/body.md || true
-          echo "冲突，已开 issue，未合并。" >> "$GITHUB_STEP_SUMMARY"
+          issue_note=""
+          if gh issue create --title "同步上游冲突（$(date -u +%F)）" --body-file /tmp/body.md > /tmp/issue-url.txt 2>/tmp/issue-error.txt; then
+            issue_url=$(cat /tmp/issue-url.txt)
+            issue_note="已开 issue：${issue_url}"
+            echo "::error title=Upstream sync conflict::同步上游冲突，未合并，已开 issue：${issue_url}"
+          else
+            issue_error=$(cat /tmp/issue-error.txt 2>/dev/null || echo "未知错误")
+            issue_note="创建冲突 issue 失败：${issue_error}"
+            echo "::error title=Upstream sync conflict::同步上游冲突，未合并；创建 issue 失败：${issue_error}"
+          fi
+          {
+            echo "### 同步上游冲突"
+            echo
+            echo "冲突，未合并，fork 的 \`main\` 保持原样。"
+            echo
+            echo "$issue_note"
+            echo
+            echo "冲突文件："
+            echo '```'
+            printf '%s\n' "$conflicts"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
       - name: 记录这一批合了什么
