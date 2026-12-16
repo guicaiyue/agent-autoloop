@@ -25,6 +25,20 @@ export function inTheApp() {
   });
 }
 
+const HOUR = 3_600_000;
+
+/**
+ * When a subscription's usage limit lets it work again. At its 5-hour limit 2.1.318 ends the turn within two seconds with
+ * `api_error` "usage_limit_reached" and the result "You've hit your 5-hour limit · resets 1:50pm (Asia/Shanghai)", after a
+ * `rate_limit_event` whose `rate_limit_info.resetsAt` is that moment in Unix seconds. Without one, an hour.
+ */
+function limitedUntil(messages: any[], result: any) {
+  if (result.api_error !== "usage_limit_reached") return {};
+  const info = messages.findLast((message) => message?.type === "rate_limit_event")?.rate_limit_info;
+  const resets = Number(info?.resetsAt) * 1000;
+  return { limitedUntil: new Date(resets > 0 ? resets : Date.now() + HOUR).toISOString() };
+}
+
 export default {
   command: (turn) => [
     turn.program ?? findProgram("claude", inTheApp),
@@ -89,7 +103,7 @@ export default {
     // A background task that ends after its answer calls the run back for another turn, and that turn's word replaces the
     // one that carried its receipt. What it asked of the hub is still what it wants, so the words stay the last turn's and
     // the receipt is carried along: dropped, the card it asked for never exists and the work looks untouched.
-    // One it wrote wrongly is its own and is written again; only a turn with no receipt at all keeps the earlier one.
+    // Keep the latest attempt even when malformed: it still needs repair after another callback with no receipt.
     const own = readMessage(said);
     const carried =
       own.receipt === undefined && own.problem === undefined
@@ -102,7 +116,7 @@ export default {
     const text = carried === undefined ? said : `${said}\n\n${carried}`;
     if (result.is_error || result.subtype !== "success") {
       const error = said.split("\n")[0] || result.errors?.[0] || result.subtype || "没留下结果";
-      return { ...known, usage, sessionUsage, finished: true, error };
+      return { ...known, usage, sessionUsage, finished: true, error, ...limitedUntil(messages, result) };
     }
     return { text, ...known, usage, sessionUsage, finished: true };
   },

@@ -1,6 +1,7 @@
 // `try` against a real hub, from `init` on. Failure cases: a failure from before this try is reported as this try's, or
 // not said at all so it looks as if nothing is going on; a failure of a run that was already waiting isn't reported; a
-// question still open from before is missed because no new card comes for it, so try waits out its five minutes.
+// question still open from before is missed because no new card comes for it, so try waits out its five minutes. A run
+// that is queued but has never been tried is announced as one that failed before, with a retry time that isn't coming.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { attemptsOf, newFailure } from "../cli/try.ts";
+import { attemptsOf, newFailure, waitingRetry } from "../cli/try.ts";
 
 const bin = join(import.meta.dirname, "..", "bin", "agent-autoloop.ts");
 const fence = "```";
@@ -126,15 +127,16 @@ test("only a failure since this try started counts", () => {
     ...fields,
   });
   const before = attemptsOf([run(1, 1)]);
-  assert.equal(newFailure([run(1, 1)], before), undefined, "still waiting for its retry");
-  assert.equal(newFailure([run(1, 2)], before)?.id, 1, "it failed again");
-  assert.equal(newFailure([run(2, 1)], before)?.id, 2, "a new run failed");
-  assert.equal(newFailure([run(3, 0)], before), undefined, "not tried yet");
-  assert.equal(newFailure([run(4, 1, { state: "claimed" })], before), undefined, "going again");
-  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before), undefined, "another rule");
-  assert.equal(
-    newFailure([run(6, 1, { rule: "中台：消息验证" })], before)?.id,
-    6,
-    "改名后的规则名也认（两台机器还没升级时会发旧名）",
-  );
+  const routed = ["试一下"];
+  assert.equal(newFailure([run(1, 1)], before, routed), undefined, "still waiting for its retry");
+  assert.equal(newFailure([run(1, 2)], before, routed)?.id, 1, "it failed again");
+  assert.equal(newFailure([run(2, 1)], before, routed)?.id, 2, "a new run failed");
+  assert.equal(newFailure([run(3, 0)], before, routed), undefined, "not tried yet");
+  assert.equal(newFailure([run(4, 1, { state: "claimed" })], before, routed), undefined, "going again");
+  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before, routed), undefined, "another rule");
+  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before, ["别的"])?.id, 5, "the trial rule was renamed");
+  const renamed = ["中台：消息验证"];
+  assert.equal(newFailure([run(6, 1, { rule: "中台：消息验证" })], before, renamed)?.id, 6, "old renamed rule works");
+  assert.equal(waitingRetry([run(6, 1)], routed)?.id, 6, "it did fail before, so it waits for the retry");
+  assert.equal(waitingRetry([run(7, 0)], routed), undefined, "queued but never tried: nothing has failed yet");
 });

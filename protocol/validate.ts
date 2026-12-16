@@ -26,6 +26,8 @@ export type Result = {
   outcome: "done" | "nothing" | "failed" | "cancelled";
   summary?: string;
   error?: string;
+  /** A failed round's agent can't work again before this time, such as a subscription's usage limit resetting then. */
+  limitedUntil?: string;
   session?: string;
   usage?: Usage;
   ask?: Ask[];
@@ -75,7 +77,8 @@ export function parseEvent(input: unknown): EventInput {
   };
   // Half a Unicode character is stored and looked up as different bytes, so the same id would never be recognised again.
   if (!event.id.isWellFormed()) throw new InputError("id 里有不完整的字符");
-  if (!EVENT_TYPE.test(event.type)) throw new InputError("type 只能用小写字母、数字和 . _ -，以字母开头");
+  if (!EVENT_TYPE.test(event.type))
+    throw new InputError("type 只能用小写字母、数字和 . _ -，以字母开头，最多 64 个字符");
   // The subject and link go into the Agent's prompt, so neither may carry words: a subject is an identifier, a link a
   // web address in plain ASCII (anything else percent-encoded).
   if (!/^[A-Za-z0-9#._:\/@-]*$/.test(event.subject)) throw new InputError("subject 只能用字母、数字和 # . _ : / @ -");
@@ -152,13 +155,28 @@ const validUsage = (usage: unknown) =>
   (isItem(usage) &&
     Object.values(usage as Item).every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0));
 
+/** The most bytes the hub reads in one request: a whole result, receipt and all, has to fit. */
+export const MAX_BODY = 1024 * 1024;
+
 export function parseResult(input: unknown): Result {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new InputError("结果要是一个 JSON 对象");
   }
   const result = { ...input } as Item;
   if (
-    !only(result, ["outcome", "summary", "error", "session", "usage", "ask", "notice", "resolve", "later", "events"])
+    !only(result, [
+      "outcome",
+      "summary",
+      "error",
+      "limitedUntil",
+      "session",
+      "usage",
+      "ask",
+      "notice",
+      "resolve",
+      "later",
+      "events",
+    ])
   ) {
     throw new InputError("结果里有不认识的字段");
   }
@@ -167,6 +185,9 @@ export function parseResult(input: unknown): Result {
   }
   if (!optional(result.summary, 500) || !optional(result.error, 500) || !optional(result.session, 500)) {
     throw new InputError("summary、error、session 最多 500 字");
+  }
+  if (result.limitedUntil !== undefined && (result.outcome !== "failed" || !dateTime(result.limitedUntil))) {
+    throw new InputError("limitedUntil 只能跟 failed 一起交，要是带时区的 ISO 时间");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
   if (!listOf(result.ask, 5, validAsk)) {

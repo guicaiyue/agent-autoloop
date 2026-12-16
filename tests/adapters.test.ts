@@ -1,6 +1,7 @@
 // What's different about each agent. Failure cases: a level of access maps to the wrong flag, full access is given unasked,
-// a retry starts a new conversation instead of going on, an error or a turn that never finished counts as an answer, a
-// reconnect Codex announced and got over before its turn finished fails the finished run, a program's warning is taken
+// a retry starts a new conversation instead of going on, an error or a turn that never finished counts as an answer, the
+// reason a run failed starts half way through a character when the CLI printed more than 300 units, a reconnect Codex
+// announced and got over before its turn finished fails the finished run, a program's warning is taken
 // for its answer, a finished Claude run printed as one JSON array is read as a failure, the
 // session isn't picked out, a command line's placeholder isn't filled in, or a background Codex run assumes it inherited
 // an application's browser connection. A turn that got going and then broke, or was killed before it finished, doesn't
@@ -8,7 +9,7 @@
 // new session for it; what Claude said before a background task ended is taken for its answer, or starts the wait for a
 // turn that won't exit; the raw messages of a broken Claude run become the reason it failed. A receipt an Agent wrote
 // and then lost because a background task called it back for another turn is dropped, so the card it asked for never
-// exists and the work looks untouched; or, carried along, it replaces one the last turn wrote wrongly, so a cancelled
+// exists and the work looks untouched; or, carried along, it replaces one a later turn wrote wrongly, so a cancelled
 // review comes back. Claude's tokens leave out what it read from its cache while the others' count it, so the same
 // work reads as a fraction of Codex's. A line of output that's JSON
 // but no message, like `null`, stops a plugin reading anything. A command line's placeholder pass rewrites the prompt
@@ -16,10 +17,18 @@
 // something other than what the event said. A built-in agent starts the program it finds, not the one its rules name,
 // so a wrapper that sends Claude Code to another service is never run. A service tier the rules name for Codex never
 // reaches its command line, so the run takes whatever tier the machine's own Codex config has that day. A program
-// missing for a moment, as while an update reinstalls it, stays missing until the worker restarts.
+// missing for a moment, as while an update reinstalls it, stays missing until the worker restarts, and keeps handing out
+// a path it found after an update deleted that program. The Codex the desktop app installs is missed once an update
+// leaves PATH naming the folder it deleted, and a lookup that runs while that update empties the folder throws the
+// lookup out instead of skipping the folder. An app that runs codex from inside its Microsoft Store package stops
+// copying it out, so the last copy it left behind is started as the newest: a codex a month old that doesn't know the
+// model the machine's config names. A program a terminal finds only because ~/.zshrc or ~/.bashrc puts its folder on
+// PATH is missing for a worker launchd or systemd started.
+// Claude at its usage limit doesn't say when it resets, so the hub keeps handing it rounds that fail within seconds.
+// Codex at its usage limit says when it resets only in words, so the hub retries it for days and then gives the work up.
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setup } from "./helpers.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
@@ -28,8 +37,12 @@ process.env.PATH = `/nonexistent:${process.env.PATH}`;
 const { findProgram } = await import("../worker/agents.ts");
 // Command construction must also run on CI machines without Codex installed.
 const shell = process.env.SHELL;
-const lookup = join(setup("adapters"), "lookup.sh");
-writeFileSync(lookup, '#!/bin/sh\nprintf "%s\\n" /test/codex\n', { mode: 0o755 });
+const primed = setup("adapters");
+const lookup = join(primed, "lookup.sh");
+// A program a path names has to be there: the worker looks a cached one up again once the file it named is gone.
+const installed = join(primed, "codex");
+writeFileSync(installed, "", { mode: 0o755 });
+writeFileSync(lookup, `#!/bin/sh\nprintf "%s\\n" '${installed}'\n`, { mode: 0o755 });
 process.env.SHELL = lookup;
 findProgram("codex");
 if (shell === undefined) delete process.env.SHELL;
@@ -37,6 +50,7 @@ else process.env.SHELL = shell;
 type Adapter = import("../worker/agents.ts").Adapter;
 const claude: Adapter = (await import("../plugins/claude/agent.ts")).default;
 const codex: Adapter = (await import("../plugins/codex/agent.ts")).default;
+const { inTheApp } = await import("../plugins/codex/agent.ts");
 const command: Adapter = (await import("../plugins/command/agent.ts")).default;
 const dsh: Adapter = (await import("../plugins/dsh/agent.ts")).default;
 const zcode: Adapter = (await import("../plugins/zcode/agent.ts")).default;
@@ -177,6 +191,23 @@ test("Claude Code: a resume that never got going doesn't say it started, and say
   assert.deepEqual(claude.read(stream(hook), null, ""), { session: "s" });
 });
 
+test("Claude Code: at its usage limit it says when that resets", () => {
+  // Cut down from a real 2.1.318 run on 2026-11-06.
+  const limit = {
+    type: "rate_limit_event",
+    rate_limit_info: { status: "rejected", resetsAt: 1793944200, rateLimitType: "five_hour" },
+    session_id: "s",
+  };
+  const words = "You've hit your 5-hour limit · resets 1:50pm (Asia/Shanghai)";
+  const refused = { ...said(words), is_error: true, api_error: "usage_limit_reached", api_error_status: 429 };
+  const reading = claude.read(stream(init, limit, refused), 1, "");
+  assert.deepEqual([reading.error, reading.limitedUntil], [words, "2026-11-06T05:50:00.000Z"]);
+  const unsaid = Date.parse(claude.read(stream(init, refused), 1, "").limitedUntil!) - Date.now();
+  assert.ok(unsaid > 59 * 60_000 && unsaid <= 60 * 60_000, "no time given: an hour");
+  const other = claude.read(stream(init, { ...said("API Error: 500"), is_error: true }), 1, "");
+  assert.equal(other.limitedUntil, undefined, "any other error is retried as before");
+});
+
 test("Claude Code: the raw messages of a broken run aren't the reason it failed", () => {
   assert.equal(claude.read(stream(init, tool, toolResult), 1, "连接断了").error, "连接断了");
   assert.doesNotMatch(claude.read(stream(init, tool, toolResult), 1, "").error!, /机密|tool_result/);
@@ -262,7 +293,15 @@ test("Claude Code: a receipt it wrote isn't lost when a background task calls it
     const message = readMessage(claude.read(stream(init, earlier, init, said(last)), 0, "").text!);
     assert.equal(message.receipt, undefined, "the older receipt stands in for the one it got wrong");
     assert.ok(message.problem, "and it isn't asked to write its own again");
+    // One more callback without a receipt must still leave that cancellation for repair.
+    const again = stream(init, earlier, init, said(last), init, said("没事可做：已取消"));
+    const handed = resultFrom(readMessage(claude.read(again, 0, "").text!), {});
+    assert.equal(handed.problem, message.problem, "the broken cancellation was lost on the next callback");
+    assert.equal(handed.result.later, undefined);
+    assert.equal(handed.result.summary, "已取消");
   }
+  const ordinary = stream(init, earlier, init, said('状态\n```json\n{"count":1}\n```'), init, said("完成"));
+  assert.deepEqual(readMessage(claude.read(ordinary, 0, "").text!).receipt, readMessage(earlier.result).receipt);
 });
 
 test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
@@ -338,6 +377,70 @@ test("Codex: only a finished turn's last message is its answer", () => {
   assert.equal(codex.link!("t"), "codex://threads/t");
 });
 
+test("Codex: at its usage limit it says when that resets", () => {
+  // Cut down from a real codex-cli 0.172.0 run on 2026-12-06. It writes the time in the machine's own zone, and only the
+  // time when that is today.
+  const lines = (...events: object[]) => events.map((e) => JSON.stringify(e)).join("\n");
+  const refused = (when: string) => {
+    const message = `You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again ${when}`;
+    const thread = { type: "thread.started", thread_id: "t" };
+    return lines(
+      thread,
+      { type: "turn.started" },
+      { type: "error", message },
+      { type: "turn.failed", error: { message } },
+    );
+  };
+  const reading = codex.read(refused("at Dec 10th, 2026 1:26 AM."), 1, "");
+  assert.match(reading.error!, /usage limit/);
+  assert.equal(reading.limitedUntil, new Date(2026, 11, 10, 1, 26).toISOString());
+  const tonight = new Date();
+  tonight.setHours(23, 59, 0, 0);
+  assert.equal(codex.read(refused("at 11:59 PM."), 1, "").limitedUntil, tonight.toISOString());
+  const unsaid = Date.parse(codex.read(refused("later."), 1, "").limitedUntil!) - Date.now();
+  assert.ok(unsaid > 59 * 60_000 && unsaid <= 60 * 60_000, "no time given: an hour");
+  const other = codex.read(lines({ type: "turn.failed", error: { message: "额度用完了" } }), 1, "");
+  assert.equal(other.limitedUntil, undefined, "any other error is retried as before");
+  // Only Codex's own failure says so: the agent's words in a turn that then failed can't hold the agent back.
+  const said = codex.read(
+    lines(
+      { type: "thread.started", thread_id: "t" },
+      { type: "turn.started" },
+      {
+        type: "item.completed",
+        item: { type: "agent_message", text: "You’ve hit your usage limit. Try again at Dec 14th, 2026 1:26 AM." },
+      },
+      { type: "turn.failed", error: { message: "stream disconnected" } },
+    ),
+    1,
+    "",
+  );
+  assert.equal(said.limitedUntil, undefined, "what the agent wrote is not Codex saying it");
+});
+
+test("Codex: the plans whose limit says Try again at are read too, and a time already gone by stays gone by", (t) => {
+  // Enterprise and Edu, and a plan Codex doesn't know, start the sentence there instead of after "or" (codex-rs
+  // protocol/src/error.rs, retry_suffix). Codex gives only the time when the reset falls on its own today, so a time
+  // already past when the worker reads it, as after the Mac slept through it, is a limit that is over, not tomorrow's.
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 13, 14, 0) });
+  const until = (when: string) => {
+    const message = `You’ve hit your usage limit. Try again ${when}`;
+    const events = [
+      { type: "thread.started", thread_id: "t" },
+      { type: "turn.failed", error: { message } },
+    ];
+    return codex.read(events.map((event) => JSON.stringify(event)).join("\n"), 1, "").limitedUntil;
+  };
+  assert.equal(until("at Dec 14th, 2026 1:26 AM."), new Date(2026, 11, 14, 1, 26).toISOString());
+  assert.equal(until("at 3:05 PM."), new Date(2026, 11, 13, 15, 5).toISOString());
+  assert.equal(
+    until("at 1:26 PM."),
+    new Date(2026, 11, 13, 13, 26).toISOString(),
+    "past: the hub tries again as usual",
+  );
+  assert.equal(until("later."), new Date(2026, 11, 13, 15, 0).toISOString(), "no time given: an hour");
+});
+
 test("Codex: a turn that got going says so, however it ended; one that never did doesn't", () => {
   const lines = (...events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");
   const thread = { type: "thread.started", thread_id: "t" };
@@ -368,6 +471,11 @@ test("a plain command: placeholders filled in, stdout is its last message, a bad
   assert.deepEqual(command.read("好了\n", 0, ""), { text: "好了\n" });
   assert.deepEqual(command.read("中途", null, ""), {});
   assert.match(command.read("", 3, "boom").error!, /退出码 3：boom/);
+  // Its output is kept from the end, so the window can begin half way through a character; a lone half can't be stored or
+  // printed, and the hub holds this string in `runs.error` for `status` to read.
+  const half = command.read("", 3, `😀${"x".repeat(299)}`).error!;
+  assert.ok(half.isWellFormed(), half);
+  assert.equal(half, `退出码 3：${"x".repeat(299)}`);
   assert.equal(command.link, undefined, "it has no session to go on in");
 });
 
@@ -392,6 +500,29 @@ test("a program that isn't there says so", () => {
   assert.throws(() => findProgram("surely-not-installed-anywhere"), /找不到 surely-not-installed-anywhere/);
 });
 
+test("a program on the PATH a terminal's shell sets up is found", { skip: process.platform === "win32" }, () => {
+  const folder = setup("adapters-terminal");
+  const program = join(folder, "terminal-agent");
+  writeFileSync(program, "", { mode: 0o755 });
+  // Like zsh: a login shell that isn't interactive skips ~/.zshrc, and an interactive one may print before the PATH.
+  const terminal = join(folder, "shell.sh");
+  writeFileSync(
+    terminal,
+    `#!/bin/sh\n[ "$1 $2" = "+m -ic" ] || exit 1\nprintf '%s\\n' 'Welcome back' "/nonexistent:${folder}"\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  const shell = process.env.SHELL;
+  process.env.SHELL = terminal;
+  try {
+    assert.equal(findProgram("terminal-agent"), program);
+  } finally {
+    if (shell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = shell;
+  }
+});
+
 test("a program missing at one lookup is found at the next once it's back", () => {
   const program = join(setup("adapters-reinstall"), "reinstalled-agent");
   assert.throws(() => findProgram("reinstalled-agent", () => [program]), /找不到 reinstalled-agent/);
@@ -399,6 +530,96 @@ test("a program missing at one lookup is found at the next once it's back", () =
   assert.equal(
     findProgram("reinstalled-agent", () => [program]),
     program,
+  );
+});
+
+test("a program the app moved is found where it keeps it now, newest first", () => {
+  const local = setup("adapters-codex-app");
+  const root = join(local, "OpenAI", "Codex", "bin");
+  const yesterday = join(root, "5b4923dff14fbe66");
+  const today = join(root, "89cd6612adc9c8d8");
+  const helpersOnly = join(root, "6b3391ee968b4b80");
+  for (const folder of [yesterday, today, helpersOnly]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(yesterday, "codex.exe"), "");
+  writeFileSync(join(today, "codex.exe"), "");
+  // The app keeps its other programs in these folders too, and a folder without codex.exe isn't where codex is: the
+  // same as one an update took codex.exe out of after the list was read, which is left out rather than thrown.
+  writeFileSync(join(helpersOnly, "rg.exe"), "");
+  utimesSync(join(yesterday, "codex.exe"), new Date("2026-11-21T00:12:00Z"), new Date("2026-11-21T00:12:00Z"));
+  utimesSync(join(today, "codex.exe"), new Date("2026-11-21T00:13:00Z"), new Date("2026-11-21T00:13:00Z"));
+  const usual = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  try {
+    assert.deepEqual(
+      inTheApp().slice(0, 2),
+      [join(today, "codex.exe"), join(yesterday, "codex.exe")],
+      "the newest folder the app kept a codex.exe in comes first",
+    );
+  } finally {
+    if (usual === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = usual;
+  }
+});
+
+test("a codex the app runs from its package comes before the copies it stopped refreshing", () => {
+  const local = setup("adapters-codex-package");
+  const copied = join(local, "OpenAI", "Codex", "bin", "5b4923dff14fbe66", "codex.exe");
+  // The package sits in a folder this account can't list, named for a version that changes with every update. Here it
+  // is a folder beside the rest only so the test can make it; nothing but the links below says where it is.
+  const resources = join(local, "elsewhere", "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0", "app", "resources");
+  const packaged = join(resources, "codex.exe");
+  // What Windows keeps for the package under the account's own folder: one link per command the package declares, each
+  // naming a program inside it, and none of them codex.exe.
+  const aliases = join(local, "Microsoft", "WindowsApps", "OpenAI.Codex_2p2nqsd0c76g0");
+  for (const folder of [dirname(copied), resources, join(resources, "plugins", "chrome"), aliases])
+    mkdirSync(folder, { recursive: true });
+  for (const program of [copied, packaged]) writeFileSync(program, "");
+  symlinkSync(join(resources, "codex-command-runner.exe"), join(aliases, "codex-core-command-runner.exe"));
+  symlinkSync(
+    join(resources, "plugins", "chrome", "extension-host.exe"),
+    join(aliases, "codex-chrome-native-host.exe"),
+  );
+  // Not every name there is a link, and a link doesn't have to lead into the package: neither is where codex is.
+  writeFileSync(join(aliases, "desktop.ini"), "");
+  symlinkSync(join(local, "elsewhere", "other.exe"), join(aliases, "other.exe"));
+  const stamp = (file: string, time: string) => utimesSync(file, new Date(time), new Date(time));
+  stamp(copied, "2026-11-10T00:36:00Z");
+  stamp(packaged, "2026-12-11T20:01:00Z");
+  const usual = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  try {
+    assert.deepEqual(
+      inTheApp().slice(0, 2),
+      [packaged, copied],
+      "the app's own codex is newer than the last copy it left behind, and is named once",
+    );
+    // An app that still copies codex out leaves a copy no older than its own, and that copy is the one known to start
+    // from outside the package.
+    stamp(copied, "2026-12-11T20:01:00Z");
+    assert.deepEqual(inTheApp().slice(0, 2), [copied, packaged], "a copy as new as the app's own stays first");
+  } finally {
+    if (usual === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = usual;
+  }
+});
+
+test("a program moved while the worker runs is looked up again", () => {
+  const folder = setup("adapters-moved");
+  const before = join(folder, "5b4923dff14fbe66", "moved-agent");
+  mkdirSync(join(folder, "5b4923dff14fbe66"), { recursive: true });
+  writeFileSync(before, "", { mode: 0o755 });
+  assert.equal(
+    findProgram("moved-agent", () => [before]),
+    before,
+  );
+  const after = join(folder, "89cd6612adc9c8d8", "moved-agent");
+  mkdirSync(join(folder, "89cd6612adc9c8d8"), { recursive: true });
+  writeFileSync(after, "", { mode: 0o755 });
+  unlinkSync(before);
+  assert.equal(
+    findProgram("moved-agent", () => [before, after]),
+    after,
+    "a cached path that's gone isn't an answer",
   );
 });
 

@@ -42,15 +42,20 @@ test("two marked receipts for one subject on the same day each hand off once", (
   }
 });
 
-test("stable ids remain idempotent and only changed content warns without disclosing earlier data", () => {
+test("stable ids remain idempotent and changed content is rejected without disclosing earlier data", () => {
   const id = "stable-$AGENT_AUTOLOOP_RUN_EXTRA";
   hub.ingest("app", { id, type: "feedback.new", subject: "#7", summary: "旧内容" });
   const first = take()!;
   hub.finish(first.run, first.token, { outcome: "done" });
   assert.deepEqual(submit(id, "旧内容"), []);
-  const cards = submit(id, "新内容");
-  assert.equal(cards.length, 1);
-  assert.match(cards[0].text, /内容不同/);
-  assert.doesNotMatch(cards[0].text, /旧内容/);
+  hub.execute("runRule", ["巡检", "owner", { subject: "#7" }]);
+  const job = take()!;
+  const changed = hub.finish(job.run, job.token, {
+    outcome: "done",
+    events: [{ id, type: "feedback.new", subject: "#7", summary: "新内容" }],
+  });
+  assert.deepEqual(changed.rejected, [{ what: "events", reason: `事件「${id}」这个编号已经记过另一件事，这次没有记` }]);
+  assert.equal(rows(hub.getView(), "cards", { run_id: job.run }).length, 0);
+  assert.doesNotMatch(JSON.stringify(changed), /旧内容/);
   assert.equal(take(), null);
 });
