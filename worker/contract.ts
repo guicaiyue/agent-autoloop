@@ -4,6 +4,7 @@
 // of the hub it writes in a receipt, so it needs no tool, no key and no connection to the hub at all.
 import { createHash } from "node:crypto";
 import { InputError } from "../kernel/errors.ts";
+import { typeMatches } from "../kernel/rules.ts";
 import type { Job } from "../protocol/job.ts";
 import { MAX_BODY, parseResult, type Result } from "../protocol/validate.ts";
 
@@ -15,7 +16,49 @@ const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events"];
 const BLOCK = /(?<=^|\n)[ \t]*```agent-autoloop[ \t]*\r?\n((?:[^\n]*\n)*?)[ \t]*```[ \t]*(?=\r?\n|$)/g;
 const JSON_BLOCK = /(?<=^|\n)[ \t]*```json[ \t]*\r?\n((?:[^\n]*\n)*?)[ \t]*```[ \t]*(?=\r?\n|$)/g;
 const OPENED = /(?<=^|\n)[ \t]*```agent-autoloop[ \t]*\r?\n/;
+// Model debris that can stand in for the whole answer: placeholder notes, and the full-width-bar markup tokens some models
+// leak instead of text (such as `[reasoning unavailable]</｜DSML｜ calls>`). Only a line made up of these counts as damaged.
+const DEBRIS = /\[(?:reasoning|thinking|content|response|output)\s+unavailable\]|<\/?｜[^<>]*(?:>|$)/i;
 const unique = <T>(items: T[]) => [...new Set(items)];
+
+/** Whether a line is only model debris (and padding), with no readable conclusion of its own. */
+function debrisOnly(line: string): boolean {
+  let rest = line;
+  let found = false;
+  while (true) {
+    const match = DEBRIS.exec(rest);
+    if (!match) break;
+    found = true;
+    rest = `${rest.slice(0, match.index)}${rest.slice(match.index + match[0].length)}`;
+  }
+  return found && rest.replace(/[\s\p{P}\p{Cf}]+/gu, "") === "";
+}
+
+/** The first line when a message's conclusion is only model debris, or undefined when there is readable output. */
+export function damagedOutput(said: string): string | undefined {
+  const prose = said.replace(BLOCK, "");
+  const lines = prose
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) =>
+      line
+        .replace(/^[#>*\s]+/, "")
+        .replace(/\*\*/g, "")
+        .trim(),
+    );
+  if (!lines.length) return undefined;
+  if (debrisOnly(lines[0])) return lines[0];
+  let debris: string | undefined;
+  for (const line of lines) {
+    if (debrisOnly(line)) {
+      debris ??= line;
+      continue;
+    }
+    if (line.replace(/[\s\p{P}\p{Cf}]+/gu, "") !== "") return undefined;
+  }
+  return debris;
+}
 
 /** Keep even a broken receipt for repair: skipping it can bring back a request an earlier turn made. */
 export function receiptBlock(said: string): string | undefined {
@@ -114,12 +157,20 @@ export const repairPrompt = (problem: string) =>
   `你上一条消息的回执读不懂（${problem}）。你做过的事不要重做，也不要调用任何工具，` +
   "只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。";
 
+export const damagedRepairPrompt = (summary: string) =>
+  `你上一条消息的最终输出损坏了，缺少有效结论或回执（收到的首行是：${fit(summary, 200)}）。` +
+  "你做过的事不要重做，也不要调用任何工具，只把最后一条消息重写一遍：第一行写一句完整结论" +
+  "（做成了什么，或写“没跑成：原因”，或写“没事可做：原因”）；需要中台做事时在末尾附一个标记为 agent-autoloop " +
+  "的代码块，里面是合法的 JSON，不需要就不附。";
+
 type Message = {
   outcome: "done" | "nothing" | "failed";
   summary?: string;
   error?: string;
   receipt?: Record<string, unknown>;
   problem?: string;
+  /** The first line of model debris standing in for a conclusion, when the output is damaged. */
+  damaged?: string;
 };
 
 /** Keep a field within its UTF-16 unit limit without splitting a character. The source plugins cap event words the same way. */
@@ -176,6 +227,11 @@ export function readMessage(said: string): Message {
     .replace(/\*\*/g, "")
     .trim();
   if (!said.trim()) return { outcome: "failed", error: "没留下结果" };
+  const damage = damagedOutput(said);
+  if (damage) {
+    const damaged = fit(damage, 200);
+    return { outcome: "failed", error: `模型收尾输出损坏：${damaged}`, damaged };
+  }
   const rest = (word: string) => first.slice(word.length).replace(/^[\s:：]+/, "");
   const failed = FAILED.find((word) => first.startsWith(word));
   const nothing = NOTHING.find((word) => first.startsWith(word));
@@ -226,6 +282,7 @@ export function readMessage(said: string): Message {
 export function resultFrom(
   message: Message,
   extra: Pick<Result, "session" | "usage">,
+  emits?: string[],
 ): { result: Result; problem?: string } {
   const base: Result = {
     outcome: message.outcome,
@@ -237,6 +294,18 @@ export function resultFrom(
   if (message.problem) return { result: base, problem: message.problem };
   try {
     const result = parseResult({ ...base, ...message.receipt });
+    if (emits !== undefined) {
+      const illegal = unique(
+        (result.events ?? []).map((event) => event.type).filter((type) => !typeMatches(emits, type)),
+      );
+      if (illegal.length) {
+        const allowed = emits.length ? `规则只允许发 ${emits.join("、")} 类型的事件` : "规则没有写可以发事件";
+        return {
+          result: base,
+          problem: `回执里的事件类型 ${illegal.join("、")} 不被规则允许（${allowed}）：删掉这些 events，或改成允许的类型后重写回执`,
+        };
+      }
+    }
     // Each part within its limit can still add up to more than the hub reads: refused, the whole result would be lost.
     const bytes = Buffer.byteLength(JSON.stringify(result));
     if (bytes > MAX_BODY) {

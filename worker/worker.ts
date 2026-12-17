@@ -26,7 +26,7 @@ import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
 import { addUsage, dateTime, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
-import { fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { damagedRepairPrompt, fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
 // Old hubs can send ordinary jobs for a third-party plugin of the same name.
@@ -64,6 +64,10 @@ type Entry = {
   session: string;
   resume: string | null;
   repairs: number;
+  /** What the last repair was for; a damaged conclusion never falls back to keeping its own first line as done. */
+  repair?: "receipt" | "damaged";
+  /** The damaged first line this run started with, kept for the failure error after a rewrite goes wrong. */
+  damaged?: string;
   triedFresh: boolean;
   usage?: Usage;
   usageBaseline?: Usage;
@@ -462,18 +466,44 @@ export function createWorker({
     }
   }
 
+  const allowedEvents = (entry: Entry) => entry.job.rule.emits?.types ?? [];
+
   function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
     const original = { ...entry, turn: entry.turn - entry.repairs };
     const reading = read(original, adapter, 0);
-    const { result } = resultFrom(readMessage(reading.text ?? ""), {
-      session: reading.session ?? (adapter.link ? entry.session : undefined),
-      usage: entry.usage,
-    });
+    const { result } = resultFrom(
+      readMessage(reading.text ?? ""),
+      {
+        session: reading.session ?? (adapter.link ? entry.session : undefined),
+        usage: entry.usage,
+      },
+      allowedEvents(entry),
+    );
     const notice: Notice = {
       title: `「${entry.job.rule.name}」的回执读不懂`,
       text: `这一轮按第一行算结束了，但它要中台做的事没有生效（${problem}）。原文在 ${files(original).out}，留 ${KEEP_DAYS} 天。`,
     };
     endWith(entry, { ...result, notice: [...(result.notice ?? []), notice] });
+  }
+
+  /** The first-line summary of the damaged output this run started with, for the failure error. */
+  function damagedLine(entry: Entry, adapter: Adapter) {
+    if (entry.damaged) return entry.damaged;
+    const original = { ...entry, turn: entry.turn - entry.repairs };
+    const reading = read(original, adapter, 0);
+    return readMessage(reading.text ?? "").damaged;
+  }
+
+  /** A damaged conclusion the agent could not rewrite hands in a retryable failure, never its debris as done. */
+  function failDamaged(
+    entry: Entry,
+    adapter: Adapter,
+    detail: string | undefined,
+    extra: Pick<Result, "session" | "usage">,
+  ) {
+    const summary = damagedLine(entry, adapter) ?? entry.damaged ?? "没有可读结论";
+    const error = `模型收尾输出损坏：${fit(summary, 200)}${detail ? `（${detail}）` : ""}`;
+    return endWith(entry, { outcome: "failed", error: fit(error, 500), ...extra });
   }
 
   /**
@@ -494,6 +524,8 @@ export function createWorker({
     if (seen.session) entry.session = seen.session;
     const usage = entry.usage && { usage: entry.usage };
     const known = session && { session };
+    const extra = { ...(known || {}), ...(usage || {}) };
+    const damagedRepair = entry.repair === "damaged";
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
@@ -501,11 +533,13 @@ export function createWorker({
       // 已停止 there is a claim about a fact nobody observed, and it is the line the owner reads on the third failure.
       const stopped = unseen ? "停止信号发出后没能确认进程组已结束，进程可能还在" : "已停止";
       const error = `超过 ${minutes} 分钟还没结束，${stopped}`;
+      if (damagedRepair) return failDamaged(entry, adapter, error, extra);
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       return endWith(entry, { outcome: "failed", error, ...known, ...usage });
     }
     if (seen.error !== undefined || !seen.text?.trim()) {
       const error = seen.error || "没留下结果";
+      if (entry.repairs && damagedRepair) return failDamaged(entry, adapter, `重写失败：${error}`, extra);
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
@@ -527,8 +561,29 @@ export function createWorker({
       return endWith(entry, { outcome: "failed", error: fit(error, 500), ...limited, ...known, ...usage });
     }
     const message = readMessage(seen.text);
-    const { result, problem } = resultFrom(message, { session, usage: entry.usage });
+    if (message.damaged) {
+      entry.damaged = message.damaged;
+      // A receipt repair that itself came back damaged is a rewrite failure: keep the original business result and alert.
+      if (entry.repairs > 0 && !damagedRepair) {
+        return discardReceipt(entry, adapter, `模型收尾输出损坏：${message.damaged}`);
+      }
+      if (entry.repairs < REPAIRS && seen.session) {
+        log(`run ${entry.run}: final output damaged (${message.damaged}); asking again`);
+        entry.repairs += 1;
+        entry.repair = "damaged";
+        entry.resume = seen.session;
+        try {
+          launch(entry, adapter, damagedRepairPrompt(message.damaged));
+          return;
+        } catch (error) {
+          return failDamaged(entry, adapter, String(error), extra);
+        }
+      }
+      return failDamaged(entry, adapter, undefined, extra);
+    }
+    const { result, problem } = resultFrom(message, { session, usage: entry.usage }, allowedEvents(entry));
     if (!problem) {
+      if (damagedRepair) return endWith(entry, result);
       if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
       if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
       return endWith(entry, result);
@@ -537,14 +592,17 @@ export function createWorker({
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
+      entry.repair = damagedRepair ? "damaged" : "receipt";
       entry.resume = seen.session;
       try {
         launch(entry, adapter, repairPrompt(problem));
         return;
       } catch (error) {
+        if (damagedRepair) return failDamaged(entry, adapter, String(error), extra);
         return discardReceipt(entry, adapter, String(error));
       }
     }
+    if (damagedRepair) return failDamaged(entry, adapter, problem, extra);
     discardReceipt(entry, adapter, problem);
   }
 
@@ -657,7 +715,18 @@ export function createWorker({
       if (!Array.isArray(answer?.rejected)) {
         return log(`run ${entry.run}: couldn't hand in the result: the hub's answer didn't confirm it`);
       }
-      for (const item of answer.rejected) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
+      if (answer.rejected.length) {
+        const reasons = answer.rejected.map((item: { reason?: unknown }) =>
+          typeof item?.reason === "string" ? item.reason : JSON.stringify(item),
+        );
+        log(
+          `run ${entry.run}: the hub did not apply ${answer.rejected.length} receipt action(s): ${reasons.join("；")}`,
+        );
+        for (const item of answer.rejected) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
+        tellOwner(
+          `第 ${entry.run} 轮的结果中台只收下了一部分，${answer.rejected.length} 项没有生效：${reasons.join("；")}`,
+        );
+      }
       log(`run ${entry.run}: ${entry.result.outcome}`);
     } catch (error) {
       if (!(error instanceof HubError) || error.status < 400 || error.status >= 500) {
@@ -675,6 +744,19 @@ export function createWorker({
     verified.delete(entry.dir);
   }
 
+  /** The configured command is the worker's only way to reach the owner, for the hub gone or a receipt partly refused. */
+  function tellOwner(text: string, failure = "couldn't tell anyone") {
+    if (!unreachable?.length) return false;
+    const [program, args] = commandLine(unreachable.map((part) => part.replaceAll("{text}", text)));
+    try {
+      execFileSync(program, args, { timeout: 60_000, stdio: "ignore", windowsHide: true });
+      return true;
+    } catch (error) {
+      log(`${failure}: ${error}`);
+      return false;
+    }
+  }
+
   /** Nothing else can tell the owner when the hub is what's gone. */
   function watchHub(reachable: boolean, moment: number) {
     if (reachable) {
@@ -688,13 +770,7 @@ export function createWorker({
     tries += 1;
     const minutes = Math.floor((moment - unreachableSince) / 60_000);
     const text = `${name} 连不上中台已经 ${minutes} 分钟了，派给它的活暂时没人接；它还在一直重试。`;
-    const [program, args] = commandLine(unreachable.map((part) => part.replaceAll("{text}", text)));
-    try {
-      execFileSync(program, args, { timeout: 60_000, stdio: "ignore", windowsHide: true });
-      told = true;
-    } catch (error) {
-      log(`couldn't tell anyone the hub is gone: ${error}`);
-    }
+    told = tellOwner(text, "couldn't tell anyone the hub is gone") || told;
   }
 
   /** Trouble with one run, a folder it can't write to say, is for the next round and holds up no other. */

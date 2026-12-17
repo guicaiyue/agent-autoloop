@@ -106,7 +106,7 @@ export default {
     // Keep the latest attempt even when malformed: it still needs repair after another callback with no receipt.
     const own = readMessage(said);
     const carried =
-      own.receipt === undefined && own.problem === undefined
+      own.receipt === undefined && own.problem === undefined && own.damaged === undefined
         ? messages
             .slice(0, messages.lastIndexOf(result))
             .filter((message) => message?.type === "result")
