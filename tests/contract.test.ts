@@ -375,7 +375,7 @@ test("a receipt event type the rule's emits does not allow is sent back for a re
   assert.equal(refused.result.events, undefined, "the illegal event is not handed in");
   assert.equal(refused.result.summary, "做完了", "what stands without the receipt is kept");
   const noEmits = resultFrom(message, {}, []);
-  assert.match(noEmits.problem!, /没有写可以发事件/);
+  assert.match(noEmits.problem!, /规则没有写可以发事件/);
   assert.equal(noEmits.result.events, undefined);
   const allowed = '做完了\n```agent-autoloop\n{"events":[{"id":"e1","type":"feedback.new","subject":"#1"}]}\n```';
   for (const emits of [["feedback.new"], ["feedback.*"], ["*"]]) {

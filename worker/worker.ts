@@ -466,7 +466,7 @@ export function createWorker({
     }
   }
 
-  const allowedEvents = (entry: Entry) => entry.job.rule.emits?.types;
+  const allowedEvents = (entry: Entry) => entry.job.rule.emits?.types ?? [];
 
   function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
     const original = { ...entry, turn: entry.turn - entry.repairs };

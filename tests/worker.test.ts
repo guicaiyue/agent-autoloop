@@ -610,7 +610,10 @@ test("a receipt too big for the hub to take in one go is asked for again, not ha
     `session=s-big\n做完了\n\n${FENCE}agent-autoloop\n${JSON.stringify({ events: events.slice(0, 10) })}\n${FENCE}\n`,
   );
   const script = `if [ -n "$1" ]; then cat "${small}"; echo "$2" > "${folder}/big-asked-again.txt"; exit 0; fi; echo did-it >> "${folder}/big-work.txt"; cat "${big}"`;
-  hub.jobs.push(job({ use: "scripted", command: [script] }));
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [script] }),
+    rule: { name: "意见", cwd: folder, prompt: "按手册做。", emits: { source: "app", types: ["item"] } },
+  });
   const w = worker(hub);
   await until(w, () => hub.results.length === 1);
   assert.equal(readFileSync(join(folder, "big-work.txt"), "utf8"), "did-it\n", "the work was done once");
@@ -1247,7 +1250,10 @@ test("a bare handoff followed by an oversized event summary is corrected in sess
   const long = said("oversized", marked("长".repeat(201)));
   const right = said("corrected", marked(event.summary));
   const script = `if [ -z "$1" ]; then echo work >> "${folder}/handoff"; cat "${bare}"; elif [ -f "${folder}/rewritten" ]; then cat "${right}"; else touch "${folder}/rewritten"; cat "${long}"; fi`;
-  hub.jobs.push(job({ use: "scripted", command: [script] }));
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [script] }),
+    rule: { name: "意见", cwd: folder, prompt: "按手册做。", emits: { source: "app", types: ["step.next"] } },
+  });
   await until(worker(hub), () => hub.results.length === 1);
   assert.equal(readFileSync(join(folder, "handoff"), "utf8"), "work\n");
   assert.equal(hub.results[0].usage.input, 3);
@@ -1421,6 +1427,81 @@ test("a legal receipt event type goes through without a rewrite or notice", asyn
   assert.equal(hub.results[0].outcome, "done");
   assert.equal(hub.results[0].events[0].type, "feedback.new");
   assert.equal(hub.results[0].notice, undefined);
+});
+
+test("receipt events from a rule without emits are rewritten in session with the rule's allowed types empty", async () => {
+  const hub = fakeHub();
+  const wrong = said(
+    "events-no-emits",
+    `session=s-no-emits\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.new", subject: "#1", summary: "没有 emits" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  const right = said(
+    "events-no-emits-fixed",
+    `session=s-no-emits\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ notice: [{ title: "看一眼", text: "没写 emits 也能交通知" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  const script = `if [ -n "$1" ]; then cat "${right}"; echo "$2" > "${folder}/no-emits-asked.txt"; exit 0; fi; echo did-it >> "${folder}/no-emits-work.txt"; cat "${wrong}"`;
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [script] }),
+    rule: { name: "巡检", cwd: folder, prompt: "检查。" },
+  });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "no-emits-work.txt"), "utf8"), "did-it\n", "the business ran once");
+  const asked = readFileSync(join(folder, "no-emits-asked.txt"), "utf8");
+  assert.match(asked, /规则没有写可以发事件/);
+  assert.match(asked, /不要重做/);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "做完了");
+  assert.equal(hub.results[0].session, "s-no-emits");
+  assert.equal(hub.results[0].events, undefined);
+  assert.deepEqual(hub.results[0].notice, [{ title: "看一眼", text: "没写 emits 也能交通知" }]);
+  assert.deepEqual(hub.results[0].usage, { input: 2, output: 2 }, "both launches count");
+});
+
+test("receipt events from a rule without emits are dropped and alert the owner if they stay", async () => {
+  const hub = fakeHub();
+  const wrong = said(
+    "events-no-emits-stay",
+    `session=s-no-emits-bad\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.new", subject: "#1", summary: "没有 emits" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [`echo x >> "${folder}/no-emits-tries.txt"; cat "${wrong}"`] }),
+    rule: { name: "巡检", cwd: folder, prompt: "检查。" },
+  });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "no-emits-tries.txt"), "utf8").trim().split("\n").length, 3);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "做完了");
+  assert.equal(hub.results[0].events, undefined, "events are not handed in without emits");
+  assert.match(hub.results[0].notice[0].title, /回执读不懂/);
+  assert.match(hub.results[0].notice[0].text, /规则没有写可以发事件/);
+});
+
+test("a rule without emits still accepts a receipt that sends no events", async () => {
+  const hub = fakeHub();
+  const ok = said(
+    "no-events-ok",
+    `session=s-plain\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ notice: [{ title: "一眼", text: "没有事件" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [`echo x >> "${folder}/no-events-launches.txt"; cat "${ok}"`] }),
+    rule: { name: "巡检", cwd: folder, prompt: "检查。" },
+  });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "no-events-launches.txt"), "utf8"), "x\n", "no rewrite");
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].events, undefined);
+  assert.deepEqual(hub.results[0].notice, [{ title: "一眼", text: "没有事件" }]);
 });
 
 test("receipt actions the hub rejects are logged and the owner is told when a command is configured", async () => {
