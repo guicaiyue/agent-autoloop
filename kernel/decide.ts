@@ -266,8 +266,9 @@ function justSeen({ now }: Draft, row?: Row) {
   return age >= 0 && age < SEEN_EVERY;
 }
 
-function createCard(draft: Draft, spec: Row) {
-  const [existing] = rows(draft.view, "cards", { key: spec.key, ...(!spec.once && { state: "open" }) }, 1, true);
+function createCard(draft: Draft, spec: Row, thread?: { rule: string; lane: string }) {
+  const match = { key: spec.key, ...thread, ...(!spec.once && { state: "open" }) };
+  const [existing] = rows(draft.view, "cards", match, 1, true);
   if (existing) return { card: existing.id, duplicate: true };
   const { once, run, options, fyi, quiet, ...fields } = spec;
   const stored = {
@@ -404,9 +405,9 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
   // An open notice under this thread's key is the same notice said again, and what a later round says replaces what an
   // earlier one did: a card that only ever said the first thing would be a stale list nobody can act on. Its version goes
   // up, which is what tells a channel the message it holds is out of date. A question is never replaced: an answer to it
-  // would land on words the owner never read.
+  // would land on words the owner never read. Colons can occur in any part of the key, so match the thread separately too.
   if (kind === "notice") {
-    const [open] = rows(draft.view, "cards", { key, state: "open" }, 1, true);
+    const [open] = rows(draft.view, "cards", { key, rule: run.rule, lane: run.lane, state: "open" }, 1, true);
     if (open) {
       // Only the words and the version: run_id and session name the round that made this card, and `why` reads a card
       // by its run_id. Handing them to the latest round would take the card out of the log of the round that made it.
@@ -414,7 +415,9 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
       return;
     }
   }
-  createCard(draft, { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, ...threadOf(run), ...origin });
+  // Keep the stored key for existing cards. Colons can occur in any part, so compare the thread separately too.
+  const spec = { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, ...threadOf(run), ...origin };
+  createCard(draft, spec, { rule: run.rule, lane: run.lane });
 }
 
 /** Notices what has gone quiet: a worker that stopped coming, a run its worker stopped mentioning. */
