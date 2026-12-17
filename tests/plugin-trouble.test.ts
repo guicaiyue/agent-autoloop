@@ -268,6 +268,8 @@ async function heldWhileRulesChange(
   const up = it.up();
   await until(() => answers(it.port), "中台应答");
   const db = new DatabaseSync(join(it.home, "hub.db"));
+  // The hub can be mid-write for an instant when this starts; wait for it instead of failing the setup with SQLITE_BUSY.
+  db.exec("PRAGMA busy_timeout=10000");
   db.exec("BEGIN IMMEDIATE");
   // Moved into place, so the watcher sees one change and no second tick is waiting on the lock when it's let go.
   const file = join(it.home, "rules.json");
