@@ -28,6 +28,8 @@
 // something holding its output, or closes its output and stays, holds its place until the time limit and loses the real
 // reason. Seeing a final message before a process exits must not hide its failing exit code.
 // A third-party local-restore adapter must still run and recover, but never see malformed guarded jobs.
+// A damaged final output or an illegal emits event type must be rewritten in session or fail/alert, never silently end
+// as done; a normal conclusion quoting debris is left alone; hub-rejected receipt actions are logged and told.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -1263,4 +1265,179 @@ test("persistently truncated bare receipts alert the owner without handing off",
   assert.equal(hub.results[0].usage.input, 3);
   assert.match(hub.results[0].notice[0].title, /回执读不懂/);
   assert.equal(hub.results[0].events, undefined);
+});
+
+const emitsRule = (types: string[]) => ({
+  name: "巡检",
+  cwd: folder,
+  prompt: "检查。",
+  emits: { source: "app", types },
+});
+
+test("a damaged final output is rewritten in the same session, without redoing the work", async () => {
+  const hub = fakeHub();
+  const broken = said("damaged", "session=s-damaged\n[reasoning unavailable]</｜DSML｜ calls>\n");
+  const fixed = said(
+    "damaged-fixed",
+    `session=s-damaged\n巡检完成，一切正常\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "check:1", type: "feedback.new", subject: "#1", summary: "巡检完成" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  const script = `if [ -n "$1" ]; then cat "${fixed}"; echo "$2" > "${folder}/damaged-asked.txt"; exit 0; fi; echo did-it >> "${folder}/damaged-work.txt"; cat "${broken}"`;
+  hub.jobs.push({ ...job({ use: "scripted", command: [script] }), rule: emitsRule(["feedback.new"]) });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "damaged-work.txt"), "utf8"), "did-it\n", "the business ran once");
+  const asked = readFileSync(join(folder, "damaged-asked.txt"), "utf8");
+  assert.match(asked, /最终输出损坏/);
+  assert.match(asked, /不要重做/);
+  assert.match(asked, /不要调用任何工具/);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "巡检完成，一切正常");
+  assert.equal(hub.results[0].session, "s-damaged");
+  assert.deepEqual(
+    hub.results[0].events.map(({ id, type }: { id: string; type: string }) => ({ id, type })),
+    [{ id: "check:1", type: "feedback.new" }],
+  );
+  assert.deepEqual(hub.results[0].usage, { input: 2, output: 2 }, "both launches count");
+});
+
+test("damaged output that stays damaged or has no session fails with the debris, never a silent done", async () => {
+  const hub = fakeHub();
+  const always = said("always-damaged", "session=s-broken\n[reasoning unavailable]</｜DSML｜ calls>\n");
+  hub.jobs.push(job({ use: "scripted", command: [`echo x >> "${folder}/damaged-tries.txt"; cat "${always}"`] }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "damaged-tries.txt"), "utf8").trim().split("\n").length, 3, "two rewrites");
+  assert.equal(hub.results[0].outcome, "failed");
+  assert.match(hub.results[0].error, /模型收尾输出损坏/);
+  assert.match(hub.results[0].error, /reasoning unavailable/);
+  assert.equal(hub.results[0].summary, undefined);
+  assert.equal(hub.results[0].session, "s-broken");
+  assert.equal(hub.results[0].events, undefined, "no event is emitted from debris");
+
+  const plain = fakeHub();
+  plain.jobs.push(job({ command: ["/bin/cat", said("plain-damaged", "[reasoning unavailable]</｜DSML｜ calls>\n")] }));
+  const p = worker(plain);
+  await until(p, () => plain.results.length === 1);
+  assert.equal(plain.results[0].outcome, "failed");
+  assert.match(plain.results[0].error, /模型收尾输出损坏/);
+  assert.equal(plain.results[0].events, undefined);
+});
+
+test("a failed rewrite of damaged output keeps the damage in the failure reason and session", async () => {
+  const hub = fakeHub();
+  const broken = said("damaged-rewrite-broken", "session=s-rewrite\n[reasoning unavailable]\n");
+  const script = `if [ -n "$1" ]; then echo "rewrite broke" >&2; exit 1; fi; cat "${broken}"`;
+  hub.jobs.push(job({ use: "scripted", command: [script] }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "failed");
+  assert.match(hub.results[0].error, /模型收尾输出损坏/);
+  assert.match(hub.results[0].error, /重写失败/);
+  assert.match(hub.results[0].error, /rewrite broke/);
+  assert.equal(hub.results[0].session, "s-rewrite");
+});
+
+test("a normal conclusion that quotes model debris is not rewritten", async () => {
+  const hub = fakeHub();
+  const script = `echo x >> "${folder}/quoted-launches.txt"; echo "修复了 [reasoning unavailable] 占位符的显示"`;
+  hub.jobs.push(job({ use: "scripted", command: [script] }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "修复了 [reasoning unavailable] 占位符的显示");
+  assert.equal(readFileSync(join(folder, "quoted-launches.txt"), "utf8"), "x\n", "launched once");
+});
+
+test("an illegal receipt event type is rewritten in session with the allowed types", async () => {
+  const hub = fakeHub();
+  const wrong = said(
+    "illegal-type",
+    `session=s-events\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.other", subject: "#1", summary: "坏类型" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  const right = said(
+    "legal-type",
+    `session=s-events\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.new", subject: "#1", summary: "合法" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  const script = `if [ -n "$1" ]; then cat "${right}"; echo "$2" > "${folder}/type-asked.txt"; exit 0; fi; echo did-it >> "${folder}/type-work.txt"; cat "${wrong}"`;
+  hub.jobs.push({ ...job({ use: "scripted", command: [script] }), rule: emitsRule(["feedback.new"]) });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "type-work.txt"), "utf8"), "did-it\n", "the business ran once");
+  const asked = readFileSync(join(folder, "type-asked.txt"), "utf8");
+  assert.match(asked, /feedback\.other/);
+  assert.match(asked, /feedback\.new/);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].session, "s-events");
+  assert.deepEqual(
+    hub.results[0].events.map(({ id, type }: { id: string; type: string }) => ({ id, type })),
+    [{ id: "e1", type: "feedback.new" }],
+  );
+});
+
+test("a receipt event type that stays illegal is not sent and raises a notice", async () => {
+  const hub = fakeHub();
+  const wrong = said(
+    "always-illegal",
+    `session=s-illegal\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.other", subject: "#1", summary: "坏类型" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [`echo x >> "${folder}/illegal-tries.txt"; cat "${wrong}"`] }),
+    rule: emitsRule(["feedback.new"]),
+  });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "illegal-tries.txt"), "utf8").trim().split("\n").length, 3);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "做完了");
+  assert.equal(hub.results[0].events, undefined, "the illegal event is not handed in");
+  assert.match(hub.results[0].notice[0].title, /回执读不懂/);
+  assert.match(hub.results[0].notice[0].text, /feedback\.other/);
+  assert.match(hub.results[0].notice[0].text, /feedback\.new/);
+});
+
+test("a legal receipt event type goes through without a rewrite or notice", async () => {
+  const hub = fakeHub();
+  const legal = said(
+    "legal-only",
+    `session=s-legal\n做完了\n\n${FENCE}agent-autoloop\n` +
+      `${JSON.stringify({ events: [{ id: "e1", type: "feedback.new", subject: "#1", summary: "合法" }] })}\n` +
+      `${FENCE}\n`,
+  );
+  hub.jobs.push({
+    ...job({ use: "scripted", command: [`echo x >> "${folder}/legal-launches.txt"; cat "${legal}"`] }),
+    rule: emitsRule(["feedback.new"]),
+  });
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(readFileSync(join(folder, "legal-launches.txt"), "utf8"), "x\n");
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].events[0].type, "feedback.new");
+  assert.equal(hub.results[0].notice, undefined);
+});
+
+test("receipt actions the hub rejects are logged and the owner is told when a command is configured", async () => {
+  const hub = fakeHub();
+  const told = join(folder, "rejected-told.txt");
+  (hub as any).result = async (run: number, token: string, body: any) => {
+    hub.results.push({ run, token, ...body });
+    return { rejected: [{ what: "events", reason: "规则「意见」没有写可以发 feedback.other" }] };
+  };
+  hub.jobs.push(job());
+  const lines: string[] = [];
+  const w = worker(hub, {
+    log: (line: string) => lines.push(line),
+    unreachable: ["/bin/sh", "-c", `echo "$0" >> "${told}"`, "{text}"],
+  });
+  await until(w, async () => hub.results.length === 1 && (await w.entries()).length === 0);
+  assert.ok(lines.some((line) => line.includes("not applied") && line.includes("feedback.other")));
+  assert.ok(lines.some((line) => line.includes("did not apply 1 receipt action")));
+  assert.match(readFileSync(told, "utf8"), /feedback\.other/);
 });

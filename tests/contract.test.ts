@@ -12,10 +12,20 @@
 // The prompt leaves out the receipt limits Agents trip on (a cancelled follow-up given a time, an event summary over 200
 // characters, a link that isn't a web address), so the whole receipt is sent back to be rewritten or dropped. A rule's
 // tags sit in the context file without the prompt saying what they are, or the prompt of a rule without them changes.
+// A final answer made only of model debris (`[reasoning unavailable]`, `</｜DSML｜ calls>`) is taken as done, or normal
+// prose quoting those fragments is flagged as damaged; a receipt event type the rule's emits does not allow is handed in
+// instead of sent back with the allowed types; a damaged rewrite asks for business to be redone or tools to be called.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MAX_BODY, parseResult } from "../protocol/validate.ts";
-import { promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
+import {
+  damagedOutput,
+  damagedRepairPrompt,
+  promptFor,
+  readMessage,
+  repairPrompt,
+  resultFrom,
+} from "../worker/contract.ts";
 
 const job = (over: object = {}) => ({
   run: 7,
@@ -181,6 +191,50 @@ test("the first line says how it ended", () => {
   assert.deepEqual(readMessage(""), { outcome: "failed", error: "没留下结果" });
 });
 
+test("a final answer made only of model debris is damaged, not a done result", () => {
+  for (const text of [
+    "[reasoning unavailable]",
+    "[reasoning unavailable]</｜DSML｜ calls>",
+    "</｜DSML｜ calls>",
+    "<｜DSML｜ calls>",
+    "  <｜DSML｜ calls>\n\n",
+    "**[reasoning unavailable]**",
+    "[reasoning unavailable]\n</｜DSML｜ calls>",
+    "</｜DSML｜ calls>\n\n后面的细节",
+    "---\n[reasoning unavailable]</｜DSML｜ calls>",
+  ]) {
+    const message = readMessage(text);
+    assert.equal(message.outcome, "failed", text);
+    assert.equal(message.summary, undefined, text);
+    assert.match(message.error!, /模型收尾输出损坏/, text);
+    assert.equal(message.damaged, damagedOutput(text), text);
+    assert.equal(message.receipt, undefined, text);
+  }
+  // A damaged first line is not rescued by a receipt after it.
+  const withReceipt = readMessage(
+    '[reasoning unavailable]\n\n```agent-autoloop\n{"events":[{"id":"e","type":"feedback.new"}]}\n```',
+  );
+  assert.equal(withReceipt.outcome, "failed");
+  assert.equal(withReceipt.receipt, undefined);
+});
+
+test("ordinary summaries that mention or quote model debris are not damaged", () => {
+  for (const text of [
+    "修复了 [reasoning unavailable] 占位符的显示",
+    "记录 `</｜DSML｜ calls>` 标记的解析问题",
+    "新增测试：正常总结里引用 [reasoning unavailable] 不应误判\n细节如下",
+    "The check now reports [reasoning unavailable] instead of crashing",
+    "普通中文总结，没有残片",
+    "Routine English summary without model debris",
+  ]) {
+    const message = readMessage(text);
+    assert.equal(message.outcome, "done", text);
+    assert.equal(message.damaged, undefined, text);
+    assert.equal(message.error, undefined, text);
+    assert.equal(message.summary, text.split("\n")[0], text);
+  }
+});
+
 test("a receipt-shaped json block without the trusted marker is repaired, not silently ignored or executed", () => {
   const message = readMessage(
     '完成计划\n```json\n{"later":[{"key":"continue","at":"2026-11-06T16:00:00+08:00","about":"继续"}]}\n```',
@@ -303,6 +357,32 @@ test("asking for a rewrite says not to redo anything", () => {
   const text = repairPrompt("不是合法的 JSON");
   assert.match(text, /不是合法的 JSON/);
   assert.match(text, /不要重做/);
+  const damaged = damagedRepairPrompt("[reasoning unavailable]</｜DSML｜ calls>");
+  assert.match(damaged, /最终输出损坏/);
+  assert.match(damaged, /缺少有效结论或回执/);
+  assert.match(damaged, /不要重做/);
+  assert.match(damaged, /不要调用任何工具/);
+  assert.match(damaged, /agent-autoloop/);
+});
+
+test("a receipt event type the rule's emits does not allow is sent back for a rewrite with the allowed types", () => {
+  const message = readMessage(
+    '做完了\n```agent-autoloop\n{"events":[{"id":"e1","type":"feedback.other","subject":"#1"}]}\n```',
+  );
+  const refused = resultFrom(message, {}, ["feedback.new"]);
+  assert.match(refused.problem!, /feedback\.other/);
+  assert.match(refused.problem!, /feedback\.new/);
+  assert.equal(refused.result.events, undefined, "the illegal event is not handed in");
+  assert.equal(refused.result.summary, "做完了", "what stands without the receipt is kept");
+  const noEmits = resultFrom(message, {}, []);
+  assert.match(noEmits.problem!, /没有写可以发事件/);
+  assert.equal(noEmits.result.events, undefined);
+  const allowed = '做完了\n```agent-autoloop\n{"events":[{"id":"e1","type":"feedback.new","subject":"#1"}]}\n```';
+  for (const emits of [["feedback.new"], ["feedback.*"], ["*"]]) {
+    const legal = resultFrom(readMessage(allowed), {}, emits);
+    assert.equal(legal.problem, undefined, emits.join(","));
+    assert.equal(legal.result.events![0].type, "feedback.new");
+  }
 });
 
 test("bare receipt objects need a marker even when damaged or longer than the recorded conclusion", () => {
