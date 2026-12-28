@@ -112,10 +112,10 @@ test("Codex ignores developer configuration and only reads the review snapshot, 
   assert.ok(!policy.includes(".codex"));
   assert.ok(!policy.includes(".ssh"));
 
-  const persistent = codexCommand("/tmp/snapshot/output.json", "high", "gpt-6.2-sol", { ephemeral: false });
+  const persistent = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.3-astra", { ephemeral: false });
   assert.ok(!persistent.includes("--ephemeral"));
 
-  const resumed = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.2-sol", {
+  const resumed = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.3-astra", {
     resume: "01a24bdf-b363-79b0-9632-3a7f4476a79e",
   });
   assert.equal(resumed[0], "exec");
@@ -374,14 +374,17 @@ test("tests are set apart for a light read, except the project's guard tests and
   p.write("app.ts", "export const version = 2;\n");
   p.write("tests/app.test.ts", "// checks the version\n");
   p.write("tests/guard-writes.test.ts", "// guards the writes\n");
+  p.write("docs/notes.test.md", "test instructions\n");
   assert.deepEqual(await p.review(p.commit()), []);
   const changes = p.changes();
   const tests = changes.indexOf("# 测试");
   assert.ok(tests > 0);
-  assert.ok(changes.indexOf("tests/app.test.ts") > tests);
-  assert.ok(changes.indexOf("tests/guard-writes.test.ts") < tests);
-  assert.ok(changes.indexOf("ship.test.yml") < tests);
-  assert.ok(changes.indexOf("app.ts") < tests);
+  const prose = changes.indexOf("# 说明文字");
+  assert.ok(changes.indexOf("tests/app.test.ts") > tests && changes.indexOf("tests/app.test.ts") < prose);
+  assert.ok(changes.indexOf("docs/notes.test.md") > prose);
+  assert.equal(changes.match(/^diff --git /gm)?.length, 5);
+  for (const path of ["tests/guard-writes.test.ts", "ship.test.yml", "a/app.ts"])
+    assert.ok(changes.indexOf(path) >= 0 && changes.indexOf(path) < tests, path);
 });
 test("a root file named like a commit is reviewed as a file", async () => {
   using p = project();

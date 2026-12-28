@@ -4,7 +4,7 @@ export type Job = {
   run: number;
   token: string;
   attempt: number;
-  rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits" | "restore">;
+  rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "title" | "emits" | "restore" | "doneRequiresReceipt">;
   agent: {
     id: string;
     name: string;

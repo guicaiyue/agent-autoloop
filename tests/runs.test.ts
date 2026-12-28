@@ -67,6 +67,7 @@ test("work goes only to its agent's worker, once, with the rule and what to read
   ingest("ops", alert("probe.public"), at(0));
   const w2 = claim("w2", at(1))!;
   assert.equal(w2.rule.name, "告警");
+  assert.equal(w2.rule.doneRequiresReceipt, undefined);
   assert.equal(w2.agent.use, "codex");
   assert.equal(w2.agent.access, "full");
   assert.deepEqual(
@@ -89,6 +90,7 @@ test("queued work takes the current agent and folder together; a held claim keep
   const next = structuredClone(before);
   next.rules[0].to = "a2";
   next.rules[0].cwd = "/new-project";
+  next.rules[0].doneRequiresReceipt = true;
   ingest("app", note(1), at(0));
   try {
     hub.execute("rules", [next], at(1));
@@ -97,8 +99,10 @@ test("queued work takes the current agent and folder together; a held claim keep
     assert.ok(first);
     assert.equal(first.agent.id, "a2");
     assert.equal(first.rule.cwd, "/new-project");
+    assert.equal(first.rule.doneRequiresReceipt, true);
     const later = structuredClone(next);
     later.rules[0].cwd = "/another-project";
+    later.rules[0].doneRequiresReceipt = false;
     later.agents.a2.worker = "w3";
     later.agents.a2.access = "read";
     hub.execute("rules", [later], at(3));
@@ -314,6 +318,73 @@ test("a failed run comes back later with what came in meanwhile, in its own sess
   job = claim("w1", at(80))!;
   finish(job.run, job.token, { outcome: "done", summary: "好了" }, at(81));
   assert.equal(told()[0].state, "closed", "once it has worked the failing card closes by itself");
+});
+
+test("a required receipt failure uses the self-closing failure alert even for a quiet rule", async () => {
+  clean();
+  const hub = await import("./hub.ts");
+  const before = hub.getView().get("config", "rules")!.value;
+  const next = structuredClone(before);
+  next.rules[0].tell = "never";
+  next.rules[0].doneRequiresReceipt = true;
+  try {
+    hub.execute("rules", [next], at(0));
+    ingest("app", note(1), at(1));
+    for (const minute of [1, 6, 16]) {
+      const job = claim("w1", at(minute))!;
+      assert.equal(job.rule.doneRequiresReceipt, true);
+      finish(job.run, job.token, { outcome: "failed", error: "完成回执无效" }, at(minute));
+    }
+    const job = claim("w1", at(36))!;
+    assert.deepEqual(all("SELECT key, state, quiet FROM cards"), [
+      { key: `run:${job.run}:failing`, state: "open", quiet: 0 },
+    ]);
+    finish(job.run, job.token, { outcome: "done", summary: "已核实" }, at(37));
+    assert.deepEqual(
+      told().map((card) => card.state),
+      ["closed"],
+    );
+  } finally {
+    hub.execute("rules", [before], at(38));
+  }
+});
+
+test("quiet retries keep explicit notices and the final stop, and never hide a merged urgent event", async () => {
+  const hub = await import("./hub.ts");
+  const before = hub.getView().get("config", "rules")!.value;
+  const next = structuredClone(before);
+  next.rules[0].quietRetries = ["feedback.new"];
+  try {
+    clean();
+    hub.execute("rules", [next], at(0));
+    ingest("app", note(1), at(1));
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const now = at(attempt * 60);
+      const job = claim("w1", now)!;
+      assert.equal("quietRetries" in job.rule, false, "the server policy stays off the wire");
+      assert.equal(job.attempt, attempt);
+      const notice = attempt === 4 ? [{ title: "需要帮助", text: "仍有影响" }] : [];
+      finish(job.run, job.token, { outcome: "failed", error: "暂时失败", notice }, now);
+      if (attempt === 3) assert.deepEqual(told(), []);
+      if (attempt === 4)
+        assert.deepEqual(
+          told().map((card) => card.text),
+          ["仍有影响"],
+        );
+    }
+    assert.equal(told().length, 2);
+    assert.match(told()[1].text, /连续 10 次.*不再自动重试/);
+
+    ingest("app", note(2), at(601));
+    for (const minute of [601, 606, 616]) {
+      const job = claim("w1", at(minute))!;
+      if (minute === 616) ingest("app", note(2, "urgent"), at(minute));
+      finish(job.run, job.token, { outcome: "failed", error: "暂时失败" }, at(minute));
+    }
+    assert.match(told()[2].text, /连续 3 次/);
+  } finally {
+    hub.execute("rules", [before], at(617));
+  }
 });
 
 test("the failing card carries the last line of a long error, its end when it's long, and says where the whole of it is", () => {

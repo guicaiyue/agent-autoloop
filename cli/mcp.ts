@@ -103,8 +103,8 @@ function validArguments(tool: Tool, args: any) {
   if (!tool.inputSchema.required.every((key) => Object.hasOwn(args, key))) return false;
   const properties = tool.inputSchema.properties as Record<string, any>;
   const fits = ([key, value]: [string, unknown]) => {
+    if (!Object.hasOwn(properties, key)) return false;
     const schema = properties[key];
-    if (!schema) return false;
     if (schema.type === "integer") return Number.isSafeInteger(value) && (value as number) >= schema.minimum;
     return typeof value === "string" && value.trim().length > 0;
   };
@@ -182,7 +182,11 @@ export async function mcp() {
       return refuse(request?.id ?? null, -32600, "请求格式不正确");
     }
     const { id, method, params } = request;
+    if (id !== undefined && id !== null && typeof id !== "string" && !Number.isSafeInteger(id)) {
+      return refuse(null, -32600, "请求编号不正确");
+    }
     if (method === "notifications/cancelled") {
+      if (id !== undefined) return refuse(id, -32600, "取消要作为通知发送");
       pending.get(params?.requestId)?.abort();
       return;
     }
@@ -194,6 +198,7 @@ export async function mcp() {
     else if (method === "tools/list") reply(id, { result: { tools } });
     // Each answers by itself, however long it takes: a client's ping has to get through meanwhile.
     else if (method === "tools/call") {
+      if (pending.has(id)) return;
       const controller = new AbortController();
       pending.set(id, controller);
       void answerCall(id, params, controller.signal).finally(() => {
