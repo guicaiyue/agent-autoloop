@@ -155,9 +155,13 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
 
 多个项目共用规则时，在接单命令后加 `--review-policy owner/config:ops/review-policy.json`。插件从这个仓库的 main 读取文件。`reviewers` 按名字给出模型（字符串简写）或 `{ "model": "…", "effort": "xhigh" }`，`default` 是默认及高风险审查器名称列表，可选 `low_risk` 用于普通非高风险改动，`agents` 给每种开发 Agent 写列表，空列表免审，同名写两次独立审查两次。`trusted_submitters` 列出可以登记来源的 GitHub 数字账号。`xhigh` 路径、分支回退和显式只审查会覆盖免审：已在 `agents` 里配了非空列表的 Agent 仍按其配置审查，免审或未列出的走 `default`。已有分支规则指定审查状态时，用 `--review-status` 传它的名字。
 
-`AGENTS.md` 要有 `## 审查要点`。`review.command` 可用命令数组替换审查程序：提示词从标准输入读，`{input}` 替换成文字差异文件（同目录下还提供只读 `main/` 与 `changed/` 纯文本快照），标准输出必须是 `{"findings":[{"level":"高、中或低","title":"文件:行号和问题","how":"在项目现在的用法下怎么发生","text":"后果"}]}`；没问题交空列表。1.12.0 之前约定的“挡上线”“建议”已废弃，暂时按高、低风险读，下一个第一位版本（2.0.0）去掉，请改输出高、中或低。审查器不作通过或拒绝裁决：高、中风险交由主开发负责人逐条写明“处理：”（修法或不改理由），低风险只记进审查记录。每个审查器最多跑 30 分钟。默认 Codex 忽略用户配置、禁用记忆，只读单独的审查快照；高风险路径在同一 PR 的复核中续接原会话。`admin_merge` 默认为空；只有 main 明确列出的 PR 作者才能使用管理员合并。没有线上服务的项目可以省略 `health`，回执会明确写只完成合并。
+需要按实际改动分流时，在接单命令加 `--risk-command /absolute/path/to/classifier`。只用值班机上独立安装的可信程序。它从标准输入读 JSON，成功输出一份带 `risk` 和 `reason` 的 JSON。只有 `low` 允许按普通改动处理，`xhigh` 只提供路径提示。来源规则也覆盖只删内部文档的改动。详见 [交付协议](../../docs/protocol.md)。
 
-要按写代码的 Agent 定审查，在 `review` 里加 `agents` 和 `trusted`：
+`AGENTS.md` 要有 `## 审查要点`。`review.command` 可用命令数组替换审查程序：提示词从标准输入读，`{input}` 替换成文字差异文件（同目录下还提供只读 `main/` 与 `changed/` 纯文本快照），标准输出必须是 `{"findings":[{"level":"高、中或低","title":"文件:行号和问题","how":"在项目现在的用法下怎么发生","text":"后果"}]}`；没问题交空列表。1.12.0 之前约定的“挡上线”“建议”已废弃，暂时按高、低风险读，下一个第一位版本（2.0.0）去掉，请改输出高、中或低。审查器不作通过或拒绝裁决：高、中风险由负责人逐条填写 `处理：已修改 改动说明`、`处理：不采纳 理由` 或 `处理：误报 理由`，低风险只记进审查记录。每个审查器最多跑 30 分钟。默认 Codex 忽略用户配置、禁用记忆，只读单独的审查快照；高风险路径在同一 PR 的复核中续接原会话。`admin_merge` 默认为空；只有 main 明确列出的 PR 作者才能使用管理员合并。没有线上服务的项目可以省略 `health`，回执会明确写只完成合并。
+
+交付命令同时加 `--review-by-agent` 和 `--review-policy` 可只按可信来源决定自动审查。共用策略里明确列为空列表的来源免审，其他未列出或无法确认的来源使用默认审查。此模式忽略 `--risk-command`，不按路径强制审查或自动复核修复。显式审查、清单处理和验证修复提交仍然有效。
+
+要按项目单独指定审查器，在 `review` 里加 `agents` 和 `trusted`：
 
 ```json
 "review": {
@@ -165,13 +169,13 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
   "trusted": [12345678],
   "agents": {
     "codex": null,
-    "claude": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+    "claude": { "model": "gpt-6.3-astra", "effort": "medium" },
     "gemini": { "command": ["/绝对路径/reviewer", "{input}"] }
   }
 }
 ```
 
-`agents` 给每个 Agent 写一个审查器：`null` 是免审；`model`、`effort` 是内置 Codex 审查用的模型和推理深度，没写的那项用默认（`gpt-6.2-sol`、`high`）；`command` 换成一条命令，约定同 `review.command`。没列出的 Agent 和没声明来源的改动走默认审查，也就是 `review.command`，没写就是内置 Codex。免审的改动碰到 `xhigh` 的路径或打了 `deliver-review`，照样走默认审查，深度不变。
+`agents` 可以给每个 Agent 指定审查器。`null` 表示免审。`model` 和 `effort` 分别设置内置 Codex 的模型和推理深度，省略的字段使用默认值 `gpt-6.3-astra` 和 `medium`。`command` 的约定同 `review.command`。没列出的 Agent 和没声明来源的改动使用 `review.command`，未配置时使用内置 Codex。免审的改动碰到 `xhigh` 的路径或打了 `deliver-review`，照样走默认审查，深度不变。
 
 来源用提交状态声明。整份改动都是同一个 Agent 写的，才在要交付的提交上写这一条，说明里填 Agent 名字（小写字母开头，只用小写字母、数字和 `-`）：
 
@@ -181,9 +185,11 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 
 只认 `trusted` 里的 GitHub 账号写的状态，填账号的数字 ID（`gh api user --jq .id`）。声明跟着提交走：再推提交要重新声明，没声明就走默认审查；同步 main 产生的干净合并沿用原来的声明。要撤回，在同一个提交上再写一条 `state=failure` 的同名状态。PR 说明、标签和分支名都不算声明。
 
+可选的 `check.required` 填一项独立的 GitHub Actions 检查名称，例如 `notes / notes`。该检查应在提交和编辑说明时自动运行。交付插件在合并前核对最新一次结果，管理员合并也要通过。
+
 `check.job` 写 job 的名字；矩阵 job（名字像 `check (ubuntu-latest)`）算同一个 job，每一项都要成功。默认会在非只审查的草稿上先转 ready 再审查，让审查和完整检查并行；若项目的检查工作流会在编辑 PR 正文时取消进行中的检查，可加 `"ready_after_review": true` 等审查通过后再转 ready。检查工作流的触发类型要带 `ready_for_review`：草稿转 ready 后，只接受这之后新跑的一次检查，而 `pull_request` 默认不在转 ready 时触发。写成 `on: { pull_request: { types: [opened, synchronize, reopened, ready_for_review] } }`。
 
-开始等待检查（草稿先转正式）后超过 10 分钟仍没有新 `pull_request` 检查，或者新检查尚未结束、创建超过 10 分钟仍没有 `check.job` 指定的必需任务，插件会把 PR 转草稿再转正式，重新触发一次，只认可转回正式之后的新检查，并重新计时。前置任务已经完成也不能代替必需任务。同一个提交的自救记录随中台复查保留。重新触发后按同样条件再次卡住时，交付立即退回，说明 GitHub 收下了检查却一直没有开始，等 GitHub 恢复后重新交付。必需任务已经创建、正在排队等机器或执行时继续等待，不因运行时间长而重新触发；一轮等满 30 分钟还没跑完就一分钟后接着等，不算出错，跑一两个小时的检查也不会被退回。其他情况仍最多等待 30 分钟，暂时的 GitHub 或执行错误按原有规则重试。手动触发的 `workflow_dispatch` 检查不作为合并依据。
+开始等待检查（草稿先转正式）后超过 10 分钟仍没有新 `pull_request` 检查，或者新检查尚未结束、创建超过 10 分钟仍没有 `check.job` 指定的必需任务，插件会把 PR 转草稿再转正式，重新触发一次，只认可转回正式之后的新检查，并重新计时。前置任务已经完成也不能代替必需任务。同一个提交的自救记录随中台复查保留。首次运行的最后一个必需任务也可以用这一次恢复机会。它须与配置名称完全相同，且已排队超过 10 分钟，仍无执行器接单。插件须能读到全部任务，其他未跳过的任务都在它创建前或同一秒成功结束，至少有一项使用相同的执行器标签。重新触发后按同样条件再次卡住时，交付退回，排查 GitHub Actions 和执行器后可重新交付。其他排队和正在执行的任务继续等待。一轮等满 30 分钟还没跑完就一分钟后接着等，不算出错，跑一两个小时的检查也不会被退回。其他情况仍最多等待 30 分钟，暂时的 GitHub 或执行错误按原有规则重试。手动触发的 `workflow_dispatch` 检查不作为合并依据。
 
 规则示例（把绝对路径、接单电脑和仓库改成自己的）：
 
@@ -221,7 +227,7 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 }
 ```
 
-轮询无需配置新的 Webhook 或密钥，事件编号由标签记录与 PR 提交组成，重复读取不会重新派发；也可以直接接现有 GitHub 来源。事项按 `owner/repo#编号` 分开（超过 100 字时仓库部分截短并接上校验码，编号保持完整），`parallel` 控制并发。打 `deliver` 进入流程；同时打 `deliver-review` 只审查，在等待检查期间加上也会阻止合并；审查退回时当轮通知负责人；PR 带着 `deliver-attended`（表示有人盯着）时只写进结果，不另发通知。审查器只输出高/中/低风险清单：负责人逐条写明高/中风险的“处理：”（修法或不改理由）后，全部明确不改的可在原提交直接放行，声称已修的须推新提交（以“接受”开头、又说已修、已改、已补或修好的也算声称已修；发现全在内部文档时只删文档的推送也算修复，其余仍须新代码提交）；普通路径一轮定案，高风险路径改了代码时在同一会话做一次轻量复核后即不再审第三轮。普通 issue 打 `ask-owner` 会变成一张问题卡片，回答后去掉标签；不替你在 GitHub 发评论。
+轮询无需配置新的 Webhook 或密钥，事件编号由标签记录与 PR 提交组成，重复读取不会重新派发；也可以直接接现有 GitHub 来源。事项按 `owner/repo#编号` 分开（超过 100 字时仓库部分截短并接上校验码，编号保持完整），`parallel` 控制并发。打 `deliver` 进入流程；同时打 `deliver-review` 只审查，在等待检查期间加上也会阻止合并；审查退回时当轮通知负责人；PR 带着 `deliver-attended`（表示有人盯着）时只写进结果，不另发通知。选择“已修改”须推送修复提交。发现全在内部文档时只删文档也算修复，其余仍须新代码提交。选择“不采纳”或“误报”并说明理由即可在原提交放行。普通 issue 打 `ask-owner` 会变成一张问题卡片，回答后去掉标签；不替你在 GitHub 发评论。
 
 合并后发布失败时，修复发布后重新跟进原 PR 的 Ship 和健康检查。
 
@@ -232,7 +238,7 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 - `--progress-command /绝对路径/程序` 从标准输入收一条阶段快照，包括 `repo`、`number`、`head`、`phase`、`at`，已知时带 `merge`、`ship`、`detail`。展示失败不影响 GitHub 回执。
 - `--notify-command /绝对路径/程序` 从标准输入收 `{ "key": "…", "text": "…" }`。程序用 `key` 去重，在成功接收后返回零。这个模式下退回时流程给改动打上 `deliver-attended`，表示等交付的 Agent 接手：盯着的 Agent 读到结果、重新交付或推了新提交都算接手；退回半小时仍无人接手才把退回交给该程序通知负责人。`ask-owner` 也交给该程序转告；这个模式用中台复查每分钟重试暂时的 GitHub 或执行错误。
 
-对应的轮询命令用 `poll.ts --dispatch owner/app owner/another`。规则按 `delivery.owner.app.pr`、`delivery.owner.app.issue` 和 `delivery.owner.app.unacknowledged` 路由给固定的仓库，其中最后一种在退回半小时仍无人接手时触发。中间的 `owner.app` 是小写的仓库全名；哪种事件的类型会超过协议的 64 个字符，就只把这种事件里的这一段截短，末尾接 `-` 和整段 SHA-256 的前 8 位，让类型正好 64 个字符（全名超过 40 个字符时 `unacknowledged` 先截短，超过 49、52 个字符时 `issue`、`pr` 也截短）。放得下的照原样。同组设置 `parallel` 控制总体并发，每个项目规则可按需设置 `maxActive`（如 1 到 3）；同仓库多个 PR 的审查、首次检查和发布跟踪会并行执行，只有最终同步与合并阶段按仓库串行加锁。
+对应的轮询命令用 `poll.ts --dispatch owner/app owner/another`，每轮最多交回 100 个事件：超过时各仓库轮流出，前面的仓库积压再多也挡不住后面的；同一仓库先交最早的，其余等前面的处理掉再进来。规则按 `delivery.owner.app.pr`、`delivery.owner.app.issue` 和 `delivery.owner.app.unacknowledged` 路由给固定的仓库，其中最后一种在退回半小时仍无人接手时触发。中间的 `owner.app` 是小写的仓库全名；哪种事件的类型会超过协议的 64 个字符，就只把这种事件里的这一段截短，末尾接 `-` 和整段 SHA-256 的前 8 位，让类型正好 64 个字符（全名超过 40 个字符时 `unacknowledged` 先截短，超过 49、52 个字符时 `issue`、`pr` 也截短）。放得下的照原样。同组设置 `parallel` 控制总体并发，每个项目规则可按需设置 `maxActive`（如 1 到 3）；同仓库多个 PR 的审查、首次检查和发布跟踪会并行执行，只有最终同步与合并阶段按仓库串行加锁。
 
 中台停机时，可以在原接单机器上先确认同一项目的交付已停稳，再用可信安装目录的 `node plugins/delivery/run.ts owner/app --pr 123` 加原规则中的审查和合并参数，处理已打 `deliver` 的 PR。它直接读 GitHub 当前状态并使用相同检查。中台不可达时省略通知和看板命令。手动交付期间保持自动派单暂停，完毕后再恢复接单。
 

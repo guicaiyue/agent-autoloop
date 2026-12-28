@@ -5,7 +5,7 @@
 //   "channels": { "feishu": { "name": "飞书", "answerers": ["ou_xxx"] } } in rules.json: who may answer.
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
-import type { Card, ChannelContext } from "../../host/channels.ts";
+import { deliverCard, pendingCards, type Card, type ChannelContext } from "../../host/channels.ts";
 import { eachLine } from "../../host/lines.ts";
 import { commandLine } from "../../host/command.ts";
 import { fit } from "../../worker/contract.ts";
@@ -90,13 +90,15 @@ export function render(card: Card) {
           rows: 2,
           auto_resize: true,
           max_length: 1000,
-          label: { tag: "plain_text", content: notice ? "处理说明（可不填）" : "选项都不合适，就直接写回答" },
+          // The label stays while typing, the placeholder goes: an option click doesn't carry the words, so the label says so.
+          label: {
+            tag: "plain_text",
+            content: notice ? "处理说明（可不填）" : "写了字要点“提交文字”，点选项不会带上写的字",
+          },
           label_position: "top",
           placeholder: {
             tag: "plain_text",
-            content: notice
-              ? "比如：已回复他视频下周发；或：群发广告，不用管"
-              : "写好点“提交文字”；写了再点选项，文字不会带上",
+            content: notice ? "比如：已回复他视频下周发；或：群发广告，不用管" : "选项都不合适，就直接写回答",
           },
         },
         {
@@ -131,7 +133,8 @@ export function render(card: Card) {
   };
 }
 
-export default async function feishu({ hub, options, log, signal }: ChannelContext) {
+export default async function feishu(channel: ChannelContext) {
+  const { hub, options, log, signal } = channel;
   const program = (options.lark as string | undefined) ?? "lark-cli";
   const lark = async (args: string[], input?: string) => {
     const ran = await new Promise<{ failure?: Error; stdout: string; stderr: string }>((resolve) => {
@@ -177,19 +180,10 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
   }
 
   async function deliver() {
-    while (!signal.aborted) {
-      let card: Card | null;
-      try {
-        ({ card } = await hub.nextCard(50));
-      } catch (error) {
-        log(`couldn't reach the hub: ${error}`);
-        await new Promise((resolve) => setTimeout(resolve, 10_000));
-        continue;
-      }
-      if (!card) continue;
-      try {
+    for await (const card of pendingCards(channel)) {
+      await deliverCard(channel, card, async () => {
+        const ref = card.ref;
         const content = JSON.stringify(render(card));
-        let ref = card.ref;
         if (ref) {
           try {
             await updateMessage(ref, content);
@@ -202,13 +196,11 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
             log(`card ${card.id}: couldn't update ${ref} (${error}); sending it again`);
             await sendMessage(`agent-autoloop-card-${card.id}-v${card.version}`, content);
           }
-          // The key is the card alone, not its version: a report that got lost must not make a second message.
-        } else ref = await sendMessage(`agent-autoloop-card-${card.id}`, content);
-        await hub.delivered(card.id, card.version, ref);
-      } catch (error) {
-        log(`card ${card.id} not sent: ${error}`);
-        await hub.failed(card.id, card.version, String(error)).catch(() => {});
-      }
+          return ref;
+        }
+        // The key is the card alone, not its version: a lost acknowledgement must not make a second message.
+        return sendMessage(`agent-autoloop-card-${card.id}`, content);
+      });
     }
   }
 

@@ -63,7 +63,7 @@ Agent 结束了这一轮，问了你一个问题。它现在不占进程、不�
 答完运行 agent-autoloop status，能看到它接着把活干完。
 ```
 
-交互终端里直接输入数字回车；非交互终端运行 `agent-autoloop answer 1 2` 选择“绿色”。再跑 `agent-autoloop status`，就能看到它接上刚才的会话并显示“你选了绿色，试跑通过”，还有今天和最近 7 天的轮数、Token 和费用（[统计口径](skills/agent-autoloop/SKILL.md#看情况回答)）。
+交互终端里直接输入数字回车；非交互终端运行 `agent-autoloop answer 1 2` 选择“绿色”。`answer` 和 `resolve` 的卡片编号及 `answer` 的选项序号都按显示的十进制正整数填写，不加前导零。再跑 `agent-autoloop status`，就能看到它接上刚才的会话并显示“你选了绿色，试跑通过”，还有今天和最近 7 天的轮数、Token 和费用（[统计口径](skills/agent-autoloop/SKILL.md#看情况回答)）。
 
 ## 一件事怎么转起来
 
@@ -137,6 +137,8 @@ Linux 接单程序可以按[本机登记](docs/protocol.md#本机恢复执行位
 
 要让人看到图或文件，用 `agent-autoloop attach 截图.png` 把它放进对象存储（`config.json` 的 `attachments`），把打印出来的链接单独写在一行——协议里没有媒体，索引里只有文字，链接怎么变成图由通道自己决定：Telegram 会把第一个这样的链接取下来发成图片或文件，超过 10 MB、15 秒内取不到、类型不支持，就退回发链接本身。卡片里写的是手机能打开的那个地址（`attachments.publicUrl`），通道取图走局域网，用 `media: { public, local }` 把两者对起来。
 
+常规任务还在自动重试时，可以少收一条提醒。给规则加上 `"quietRetries": ["report.daily"]`，当这轮只有日报事件时，中台会省去连续第 3 次失败的提醒。其他类型的事件一起进来时，仍按默认方式提醒。连续失败 10 次后，中台会停止重试并通知你。
+
 ## 拿来即用的场景模板
 
 每套模板都提供示例规则和启用说明。
@@ -188,7 +190,7 @@ OpenClaw 的 `agent exec` 每次默认最多跑 600 秒，到点就算失败；�
 
 会说 ACP 的 Agent 用 `use: "acp"` 接，还能接着原来的会话做：[Agentica](https://github.com/shibing624/agentica) 1.6.1 写 `"command": ["agentica", "acp"]`，[Gemini CLI](https://geminicli.com/docs/cli/acp-mode/) 写 `"command": ["gemini", "--acp"]`，[OpenCode](https://opencode.ai/docs/acp) 写 `"command": ["opencode", "acp"]`，Antigravity 写 `"command": ["agy", "acp"]`。Agent 列出选项时，桥接先选 `model`，再按该模型的最新选项设置思考深度 `effort`。Agentica 已跑通多轮问答和跨进程会话续接（同一个 `sessionId` 走 `session/load`）；它的 ACP 会话默认放在 `~/.agentica/acp/sessions`，可用 `AGENTICA_ACP_SESSION_DIR` 换目录。只要单轮、不需要会话续接，也可以 `use: "command"` + `["agentica", "--query", "{prompt}", "--print"]`，实测跑通一轮，但没有用量统计和会话续接。Gemini CLI 0.67.0 和 OpenCode 1.1.2 已经跑通 ACP 握手，多轮问答和会话续接还没跑过。Antigravity（agy 1.5.5）在 Windows 上跑通了多轮问答和会话续接；agy 1.5.25 在 macOS 上按规则的 `model` 选上 `gemini-4-neon-xhigh` 跑通了一轮。
 
-**交付流水线。** 配好交付规则后，给 GitHub PR 打上 `deliver` 标签后，它会自己跟进到上线：**审代码 → 等 CI → 合并 PR → 等部署 → 核对线上版本**。审查可以按写代码的 Agent 指定，也可以让多个项目共用一份策略。审查和交付配置只从 `main` 读取，绝不在接单电脑上检出或运行 PR 里的代码；排队、并发和重试直接复用内核。
+**交付流水线。** 配好交付规则后，给 GitHub PR 打上 `deliver` 标签后，它会自己跟进到上线：**审代码 → 等 CI → 合并 PR → 等部署 → 核对线上版本**。审查可以按写代码的 Agent 指定，也可以让多个项目共用一份策略。审查和交付配置只从 `main` 读取，绝不在接单电脑上检出或运行 PR 里的代码；排队、并发和重试直接复用内核。内置 Codex 审查默认使用 `gpt-6.3-astra` 和 `medium` 推理深度，可在审查策略中另行指定。
 
 **写自己的插件。** 从 [Agent](examples/plugins/hello-agent/agent.ts)、[通道](examples/plugins/hello-channel/channel.ts)、[事件](examples/plugins/hello-source/source.ts) 三个可运行的最小模板开始，见[插件开发说明](docs/plugins.md)。要让 Agent 操作网页，先看[浏览器接入](docs/plugins.md#浏览器接入)。命令行和 [MCP](skills/agent-autoloop/SKILL.md#mcp-与密钥撤销) 也能查看和回答卡片。
 

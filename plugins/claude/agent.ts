@@ -59,7 +59,7 @@ export default {
     // finds it, but the desktop app, opening the session link from the run's folder, showed only its first message.
     "--disallowedTools=EnterWorktree,ExitWorktree",
   ],
-  read(stdout, code, stderr) {
+  read(stdout, code, stderr, doneRequiresReceipt = false) {
     const messages = stdout.split("\n").flatMap((line) => {
       try {
         // With "json" and verbose on in its settings, every message comes as one array on a single line.
@@ -104,13 +104,19 @@ export default {
     // one that carried its receipt. What it asked of the hub is still what it wants, so the words stay the last turn's and
     // the receipt is carried along: dropped, the card it asked for never exists and the work looks untouched.
     // Keep the latest attempt even when malformed: it still needs repair after another callback with no receipt.
+    // Two separate questions, both of which have to say there's no receipt: what this message's own blocks amount to (a
+    // damaged conclusion of its own, or a receipt it wrote wrongly), and whether it carries any receipt at all. The rule's
+    // demand for a receipt on a done round is the second question's business, not this one's.
     const own = readMessage(said);
     const carried =
-      own.receipt === undefined && own.problem === undefined && own.damaged === undefined
+      own.receipt === undefined &&
+      own.problem === undefined &&
+      own.damaged === undefined &&
+      receiptBlock(said, doneRequiresReceipt) === undefined
         ? messages
             .slice(0, messages.lastIndexOf(result))
             .filter((message) => message?.type === "result")
-            .map((message) => receiptBlock(String(message.result ?? "")))
+            .map((message) => receiptBlock(String(message.result ?? ""), doneRequiresReceipt))
             .findLast((block) => block !== undefined)
         : undefined;
     const text = carried === undefined ? said : `${said}\n\n${carried}`;

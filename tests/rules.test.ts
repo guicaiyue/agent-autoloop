@@ -41,6 +41,18 @@ const problem = (change: (r: any) => void, words: RegExp) => {
   );
 };
 
+test("quiet retries use the same nonempty event patterns as routing", () => {
+  const file = good();
+  const patterns = ["feedback.new", "report.*", "schedule.tick"];
+  file.rules[0].quietRetries = patterns;
+  assert.deepEqual(parseRules(JSON.stringify(file)).rules[0].quietRetries, patterns);
+  for (const value of [true, [], ["bad*"], "never"]) {
+    problem((r) => {
+      r.rules[0].quietRetries = value;
+    }, /规则「意见」.*quietRetries/);
+  }
+});
+
 test("a task elsewhere may say which model and effort its app runs it on", () => {
   const told = good();
   Object.assign(told.elsewhere[0], { model: "some-model", effort: "high" });
@@ -136,6 +148,9 @@ test("a mistake says which rule and what is wrong", () => {
   problem((r) => {
     r.rules[0].resume = "thread";
   }, /规则「意见」.*resume/);
+  problem((r) => {
+    r.rules[0].doneRequiresReceipt = "yes";
+  }, /规则「意见」.*doneRequiresReceipt/);
   problem((r) => {
     r.rules[0].title = "";
   }, /规则「意见」.*title/);

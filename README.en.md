@@ -65,7 +65,7 @@ Answer: agent-autoloop answer 1 <number>
 After you answer, run agent-autoloop status to see it pick the work back up and finish.
 ```
 
-In an interactive terminal, just type the option number. In a non-interactive terminal, run `agent-autoloop answer 1 2` to pick green. Then `agent-autoloop status` shows that the agent resumed its conversation and finished, along with rounds, tokens, and cost for today and the past seven days ([how they are counted](skills/agent-autoloop/SKILL.md#看情况回答)).
+In an interactive terminal, just type the option number. In a non-interactive terminal, run `agent-autoloop answer 1 2` to pick green. For `answer` and `resolve`, enter the card number and any option number as shown, using positive decimal integers without leading zeros. Then `agent-autoloop status` shows that the agent resumed its conversation and finished, along with rounds, tokens, and cost for today and the past seven days ([how they are counted](skills/agent-autoloop/SKILL.md#看情况回答)).
 
 ## How a piece of work flows
 
@@ -139,6 +139,8 @@ Besides `ask`, receipts can send notifications (`notice`), resolve open cards (`
 
 A card has no media: to show a picture or a file, put it in the object store with `agent-autoloop attach shot.png` (see `attachments` in `config.json`) and write the printed link on a line of its own. What a channel makes of that link is the channel's business: Telegram fetches the first one and sends it as a photo or a document, and falls back to the link itself when it is over 10 MB, unreachable within 15 seconds, or of a kind it won't take. The link a card carries is the one a phone can open (`attachments.publicUrl`); the channel reads the same object over the local network and swaps the two with `media: { public, local }`.
 
+To skip the automatic reminder after three failed attempts on routine work, add `"quietRetries": ["report.daily"]` to a rule. The hub skips that reminder only when every event in the run matches the list. After ten failures, it still stops retrying and notifies you.
+
 ## Ready-to-use recipes
 
 Each recipe includes sample rules and setup instructions (written in Chinese).
@@ -190,7 +192,7 @@ OpenClaw's `agent exec` stops each run after 600 seconds by default, and that co
 
 Agents that speak ACP connect with `use: "acp"` and can go on in the same session: [Agentica](https://github.com/shibing624/agentica) 1.6.1 is `"command": ["agentica", "acp"]`, [Gemini CLI](https://geminicli.com/docs/cli/acp-mode/) is `"command": ["gemini", "--acp"]`, [OpenCode](https://opencode.ai/docs/acp) is `"command": ["opencode", "acp"]`, and Antigravity is `"command": ["agy", "acp"]`. When the agent offers a choice, the bridge selects `model` first, then uses the latest options for that model to set `effort`. Agentica has run multi-turn Q&A and cross-process session resumption (the same `sessionId` via `session/load`); it stores ACP sessions in `~/.agentica/acp/sessions`, overridable with `AGENTICA_ACP_SESSION_DIR`. For a single turn without resumption, `use: "command"` with `["agentica", "--query", "{prompt}", "--print"]` also ran successfully, but reports no usage and keeps no session. Gemini CLI 0.67.0 and OpenCode 1.1.2 answered the ACP handshake; multi-turn Q&A and session resumption have not been run yet. Antigravity (agy 1.5.5) has run both on Windows; agy 1.5.25 on macOS has run a turn on the model the rule names (`gemini-4-neon-xhigh`).
 
-**Delivery pipeline.** Once delivery rules are configured, the `deliver` label takes a GitHub PR through review, CI, merge, deployment, and live-version verification. Projects can choose reviewers per authoring agent or share a policy. Delivery reads trusted settings from main and reviews a read-only snapshot on the worker.
+**Delivery pipeline.** Once delivery rules are configured, the `deliver` label takes a GitHub PR through review, CI, merge, deployment, and live-version verification. Projects can choose reviewers per authoring agent or share a policy. Delivery reads trusted settings from main and reviews a read-only snapshot on the worker. The built-in Codex reviewer defaults to `gpt-6.3-astra` with `medium` reasoning effort. You can override either setting in your review policy.
 
 **Write your own.** Start from the runnable [agent](examples/plugins/hello-agent/agent.ts), [channel](examples/plugins/hello-channel/channel.ts), and [event](examples/plugins/hello-source/source.ts) templates and the [plugin guide](docs/plugins.md). For web tasks, read [browser access](docs/plugins.md#浏览器接入) first. The CLI and [MCP](skills/agent-autoloop/SKILL.md#mcp-与密钥撤销) can also inspect and answer cards.
 
